@@ -1,0 +1,23 @@
+# .NET build outputs
+**/bin/
+**/obj/
+artifacts/
+
+# IDE metadata and personal settings
+.idea/
+.vs/
+.vscode/
+.fleet/
+*.iml
+*.sln.DotSettings.user
+*.csproj.user
+*.suo
+
+# Operating system metadata
+.DS_Store
+._*
+.Spotlight-V100/
+.Trashes/
+.fseventsd/
+Thumbs.db
+Desktop.ini

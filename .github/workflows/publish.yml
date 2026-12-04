@@ -1,0 +1,67 @@
+name: Publish package
+
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - closed
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Test and publish
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout merged commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Restore
+        run: dotnet restore MonixOne.FFlag.sln
+
+      - name: Build
+        run: dotnet build MonixOne.FFlag.sln --configuration Release --no-restore
+
+      - name: Test
+        run: >-
+          dotnet test src/MonixOne.FFlag.Tests/MonixOne.FFlag.Tests.csproj
+          --configuration Release --no-build --no-restore --
+          RunConfiguration.TreatNoTestsAsError=true
+
+      - name: Pack
+        run: >-
+          dotnet pack src/MonixOne.FFlag/MonixOne.FFlag.csproj
+          --configuration Release --no-build --no-restore --output artifacts/nuget
+
+      - name: NuGet login
+        id: nuget_login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ secrets.NUGET_USER }}
+
+      - name: Push package
+        env:
+          NUGET_TEMPORARY_API_KEY: ${{ steps.nuget_login.outputs.NUGET_API_KEY }}
+        run: >-
+          dotnet nuget push "artifacts/nuget/MonixOne.FFlag.*.nupkg"
+          --api-key "$NUGET_TEMPORARY_API_KEY"
+          --source https://api.nuget.org/v3/index.json --skip-duplicate

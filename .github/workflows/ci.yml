@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build, test and pack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Check formatting
+        run: |
+          dotnet tool restore
+          dotnet csharpier check .
+
+      - name: Restore
+        run: dotnet restore MonixOne.FFlag.sln
+
+      - name: Build
+        run: dotnet build MonixOne.FFlag.sln --configuration Release --no-restore
+
+      - name: Test
+        run: >-
+          dotnet test src/MonixOne.FFlag.Tests/MonixOne.FFlag.Tests.csproj
+          --configuration Release --no-build --no-restore --
+          RunConfiguration.TreatNoTestsAsError=true
+
+      - name: Pack
+        run: >-
+          dotnet pack src/MonixOne.FFlag/MonixOne.FFlag.csproj
+          --configuration Release --no-build --no-restore --output artifacts/nuget

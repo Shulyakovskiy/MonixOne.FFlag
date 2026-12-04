@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+git diff --cached --check
+
+snapshot=$(mktemp -d "${TMPDIR:-/tmp}/monixone-fflag-index.XXXXXX")
+trap 'rm -rf "$snapshot"' EXIT
+trap 'exit 1' HUP INT TERM
+git checkout-index --all --prefix="$snapshot/"
+
+if ! dotnet csharpier check "$snapshot"; then
+    printf '%s\n' 'Проверка форматирования индекса не пройдена.' \
+        'Выполни make tools-restore и make format, проверь diff и добавь исправленные файлы в staging.' >&2
+    exit 1
+fi

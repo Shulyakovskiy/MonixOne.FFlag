@@ -1,0 +1,355 @@
+using System.Threading.Channels;
+using FeatBit.Sdk.Server;
+using FeatBit.Sdk.Server.DataSynchronizer;
+using FeatBit.Sdk.Server.Evaluation;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+
+namespace MonixOne.FFlag;
+
+internal sealed class RemoteOptionsWorker(
+    IServiceProvider services,
+    FeatBitRemoteConfigurationBuilder registration,
+    LaunchSettings launch,
+    IEnumerable<IRemoteSection> sections,
+    TimeProvider clock,
+    ILoggerFactory logging
+) : IHostedService, IDisposable
+{
+    private readonly FeatBitOptions _options = launch.Package;
+    private readonly IRemoteSection[] _sections = [.. sections];
+    private readonly ILogger _log = logging.CreateLogger("MonixOne.FFlag");
+    private readonly CancellationTokenSource _stop = new();
+    private readonly TaskCompletionSource _initialReconciliation = new(
+        TaskCreationOptions.RunContinuationsAsynchronously
+    );
+
+    // SDK, reload and timer callbacks wake one serialized reconciliation loop.
+    private readonly Channel<bool> _signals = Channel.CreateBounded<bool>(
+        new BoundedChannelOptions(1)
+        {
+            SingleReader = true,
+            FullMode = BoundedChannelFullMode.DropWrite,
+        }
+    );
+    private IFbClient? _client;
+    private Task? _run;
+    private int _configurationChanged;
+
+    // A cached SDK evaluation never advances this transport watermark.
+    private long _transportTicks;
+    private int _disposed;
+    private DateTimeOffset? _unavailableSince;
+
+    public IFbClient? Client => Volatile.Read(ref _client);
+
+    public async Task StartAsync(CancellationToken cancellationToken)
+    {
+        foreach (var section in _sections)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            section.Initialize();
+        }
+
+        var stopping = _stop.Token;
+        _run = Task.Run(() => RunAsync(stopping), CancellationToken.None);
+        if (_options.Mode == FeatBitMode.LocalOnly)
+        {
+            return;
+        }
+
+        try
+        {
+            await _initialReconciliation.Task.WaitAsync(
+                _options.StartupWait,
+                clock,
+                cancellationToken
+            );
+        }
+        catch (TimeoutException)
+        {
+            _log.LogWarning(
+                new EventId(106, "StartupDeadline"),
+                "Initial FeatBit synchronization for {ServiceKey} exceeded {StartupWait}. Accepted fallback remains active; synchronization continues.",
+                _options.ServiceKey,
+                _options.StartupWait
+            );
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            await _stop.CancelAsync();
+            throw;
+        }
+    }
+
+    public async Task StopAsync(CancellationToken cancellationToken)
+    {
+        if (_run is not null && Volatile.Read(ref _disposed) == 0)
+        {
+            await _stop.CancelAsync().WaitAsync(cancellationToken);
+            await _run.WaitAsync(cancellationToken);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            _stop.Cancel();
+            _stop.Dispose();
+        }
+    }
+
+    private async Task RunAsync(CancellationToken cancellationToken)
+    {
+        var subscriptions = registration.Configuration.Watch(OnConfigurationChanged).ToArray();
+        await using var timer =
+            _options.Mode == FeatBitMode.Online
+                ? clock.CreateTimer(
+                    _ => Signal(),
+                    null,
+                    _options.RefreshInterval,
+                    _options.RefreshInterval
+                )
+                : null;
+        IFbClient? client = null;
+        try
+        {
+            if (_options.Mode != FeatBitMode.LocalOnly)
+            {
+                client = await CreateClientAsync(cancellationToken);
+                client.DataChanged += OnSdkChanged;
+                if (
+                    _options.Mode == FeatBitMode.Online
+                    && registration.ClientFactory is null
+                    && client is { Initialized: true, Status: FbClientStatus.Ready }
+                )
+                {
+                    // The native constructor can complete its first full sync before subscription.
+                    Interlocked.CompareExchange(ref _transportTicks, clock.GetUtcNow().UtcTicks, 0);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                Volatile.Write(ref _client, client);
+            }
+
+            Signal();
+            await foreach (var _ in _signals.Reader.ReadAllAsync(cancellationToken))
+            {
+                Reconcile(client, cancellationToken);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            _log.LogError(
+                new EventId(107, "WorkerFailed"),
+                new SafeRemoteException(error),
+                "FeatBit synchronization stopped for {ServiceKey}; review the exception and restart the host.",
+                _options.ServiceKey
+            );
+            Reconcile(null, CancellationToken.None);
+        }
+        finally
+        {
+            foreach (var subscription in subscriptions)
+            {
+                subscription.Dispose();
+            }
+
+            Volatile.Write(ref _client, null);
+            if (client is not null)
+            {
+                client.DataChanged -= OnSdkChanged;
+                if (registration.OwnsClient)
+                {
+                    try
+                    {
+                        await client.CloseAsync();
+                    }
+                    catch (Exception error) when (error is not OutOfMemoryException)
+                    {
+                        _log.LogWarning(
+                            new EventId(108, "ClientCloseFailed"),
+                            new SafeRemoteException(error),
+                            "FeatBit client shutdown failed for {ServiceKey}.",
+                            _options.ServiceKey
+                        );
+                    }
+                }
+            }
+
+            _log.LogInformation(
+                new EventId(109, "WorkerStopped"),
+                "{Mode} configuration worker stopped for {ServiceKey}.",
+                _options.Mode,
+                _options.ServiceKey
+            );
+        }
+    }
+
+    private async ValueTask<IFbClient> CreateClientAsync(CancellationToken cancellationToken)
+    {
+        var attempt = 0;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                return registration.ClientFactory is { } factory
+                    ? await factory(services, launch.Native!, cancellationToken)
+                        ?? throw new InvalidOperationException(
+                            "The FeatBit client factory returned null."
+                        )
+                    : new FbClient(launch.Native!);
+            }
+            catch (Exception error)
+                when (error is not OutOfMemoryException
+                    && !cancellationToken.IsCancellationRequested
+                )
+            {
+                if (_options.Mode == FeatBitMode.Offline)
+                {
+                    _initialReconciliation.TrySetException(
+                        new InvalidOperationException(
+                            "Cannot initialize the offline FeatBit client. Check the configured bootstrap provider.",
+                            new SafeRemoteException(error)
+                        )
+                    );
+                    throw;
+                }
+
+                var ceiling = Math.Min(30, 1 << Math.Min(attempt++, 5));
+                var retry = TimeSpan.FromSeconds(
+                    ceiling * (0.75 + Random.Shared.NextDouble() * 0.25)
+                );
+                _log.LogWarning(
+                    new EventId(110, "ClientCreationFailed"),
+                    new SafeRemoteException(error),
+                    "FeatBit client creation failed for {ServiceKey}. Retry in {RetryIn}; accepted fallback remains active.",
+                    _options.ServiceKey,
+                    retry
+                );
+                Reconcile(null, cancellationToken);
+                await Task.Delay(retry, clock, cancellationToken);
+            }
+        }
+    }
+
+    private void Reconcile(IFbClient? client, CancellationToken cancellationToken)
+    {
+        var configurationChanged = Interlocked.Exchange(ref _configurationChanged, 0) != 0;
+        var now = clock.GetUtcNow();
+        var lastSignal = Volatile.Read(ref _transportTicks);
+        DateTimeOffset? transport =
+            lastSignal == 0 ? null : new DateTimeOffset(lastSignal, TimeSpan.Zero);
+        var ready = client is { Initialized: true, Status: FbClientStatus.Ready };
+        if (ready)
+        {
+            _unavailableSince = null;
+        }
+        else
+        {
+            _unavailableSince ??= now;
+        }
+
+        var online = _options.Mode == FeatBitMode.Online;
+        var localOnly = _options.Mode == FeatBitMode.LocalOnly;
+        var stale =
+            online && !ready && now - (transport ?? _unavailableSince) >= _options.StaleAfter;
+        var useLocal = localOnly || (stale && _options.StalePolicy == StaleOptionsPolicy.UseLocal);
+        var changed = new List<IRemoteSection>();
+        foreach (var section in _sections)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string? json = null;
+            var failure =
+                localOnly ? null
+                : stale ? "Stale"
+                : client?.Status.ToString() ?? "ClientUnavailable";
+            if (ready)
+            {
+                try
+                {
+                    var detail = client!.StringVariationDetail(
+                        section.FlagKey,
+                        launch.Context,
+                        string.Empty
+                    );
+                    (string? Value, string? Error) evaluation = detail.Kind switch
+                    {
+                        ReasonKind.Off
+                        or ReasonKind.Fallthrough
+                        or ReasonKind.TargetMatch
+                        or ReasonKind.RuleMatch => (detail.Value, null),
+                        ReasonKind.Error when detail.Reason == "flag not found" => (
+                            null,
+                            "FlagNotFound"
+                        ),
+                        _ => (null, detail.Kind.ToString()),
+                    };
+                    (json, failure) = evaluation;
+                    if (json is null && failure is null)
+                    {
+                        failure = "MissingDocument";
+                    }
+                }
+                catch (Exception error) when (error is not OutOfMemoryException)
+                {
+                    failure = "EvaluationFailed";
+                    _log.LogDebug(
+                        new EventId(111, "EvaluationFailed"),
+                        new SafeRemoteException(error),
+                        "FeatBit could not evaluate {FlagKey}.",
+                        section.FlagKey
+                    );
+                }
+            }
+
+            if (section.Reconcile(json, failure, configurationChanged, useLocal, transport))
+            {
+                changed.Add(section);
+            }
+        }
+
+        if (changed.Count > 0)
+        {
+            try
+            {
+                registration.Configuration.Notify();
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                _log.LogWarning(
+                    new EventId(112, "ReloadSubscriberFailed"),
+                    new SafeRemoteException(error),
+                    "Configuration reload subscriber failed; accepted options remain active."
+                );
+            }
+
+            foreach (var section in changed)
+            {
+                section.Notify();
+            }
+        }
+
+        if (ready || localOnly)
+        {
+            _initialReconciliation.TrySetResult();
+        }
+    }
+
+    private void OnSdkChanged(object? sender, DataChangeEventArgs args)
+    {
+        Interlocked.Exchange(ref _transportTicks, clock.GetUtcNow().UtcTicks);
+        Signal();
+    }
+
+    private void OnConfigurationChanged()
+    {
+        Interlocked.Exchange(ref _configurationChanged, 1);
+        Signal();
+    }
+
+    private void Signal() => _signals.Writer.TryWrite(true);
+}
