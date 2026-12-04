@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.ComponentModel.DataAnnotations;
 using System.Net;
 using System.Net.WebSockets;
@@ -161,15 +162,19 @@ public sealed class RemoteOptionsTests
     }
 
     [Theory]
-    [InlineData(true, ReasonKind.Fallthrough, 50)]
-    [InlineData(false, ReasonKind.Off, 60)]
+    [InlineData(true, "search", ReasonKind.Fallthrough, 50)]
+    [InlineData(false, "search", ReasonKind.Off, 60)]
+    [InlineData(true, "missing-in-prod", ReasonKind.Error, 20)]
     public async Task WebHostUsesRealSdkOfflineBootstrap(
         bool enabled,
+        string flagKey,
         ReasonKind reason,
         int expected
     )
     {
         var builder = WebApplication.CreateBuilder();
+        var errors = new ConfigurationErrors();
+        builder.Logging.AddProvider(errors);
         builder.Configuration.AddInMemoryCollection(
             new Dictionary<string, string?>
             {
@@ -188,7 +193,7 @@ public sealed class RemoteOptionsTests
                         Envelope("""{"maxResults":50,"timeoutMs":1500}""", enabled)
                     )
             );
-        Register(builder);
+        Register(builder, flagKey);
 
         await using var app = builder.Build();
         await app.StartAsync();
@@ -199,14 +204,25 @@ public sealed class RemoteOptionsTests
         Assert.Same(native, status.NativeClient);
         Assert.Equal(
             reason,
-            native.StringVariationDetail("search", FbUser.Builder("another-user").Build(), "").Kind
+            native.StringVariationDetail(flagKey, FbUser.Builder("another-user").Build(), "").Kind
         );
         native.Track(FbUser.Builder("another-user").Build(), "external", 2);
         Assert.Same(applied, app.Services.GetRequiredService<IOptions<SearchOptions>>().Value);
-        Assert.Equal(
-            FeatBitOptionsSource.OfflineBootstrap,
-            Assert.Single(status.GetSections()).Source
-        );
+        var section = Assert.Single(status.GetSections());
+        if (reason == ReasonKind.Error)
+        {
+            Assert.Equal(FeatBitOptionsSource.Local, section.Source);
+            Assert.Equal("FlagNotFound", section.ErrorCode);
+            var rejection = Assert.Single(errors.Entries);
+            Assert.Equal("EvaluateFlag", rejection.Fields["Stage"]);
+            Assert.Equal(flagKey, rejection.Fields["FlagKey"]);
+            Assert.Equal("FlagNotFound", rejection.Fields["ErrorCode"]);
+        }
+        else
+        {
+            Assert.Equal(FeatBitOptionsSource.OfflineBootstrap, section.Source);
+            Assert.Empty(errors.Entries);
+        }
         await app.StopAsync();
         Assert.Equal(FbClientStatus.Closed, native.Status);
     }
@@ -216,6 +232,8 @@ public sealed class RemoteOptionsTests
     {
         await using var upstream = await StreamServer.StartAsync();
         var builder = CreateHost(["--Search:TimeoutMs=2500"]);
+        var errors = new ConfigurationErrors();
+        builder.Logging.AddProvider(errors);
         builder.Configuration["FFlagConfiguration:EnvSecret"] = "fixture-secret";
         builder.Configuration["FFlagConfiguration:StreamingUri"] = upstream.StreamingUri;
         builder.Configuration["FFlagConfiguration:EventUri"] = upstream.EventUri;
@@ -267,6 +285,11 @@ public sealed class RemoteOptionsTests
         Assert.Equal(80, first.MaxResults);
         Assert.Equal(2500, first.TimeoutMs);
         Assert.Equal([1, 2], first.Values);
+        Assert.Contains(errors.Entries, entry =>
+            entry.EventId.Name == "OptionsSubscriberFailed"
+            && Equals(entry.Fields["FlagKey"], "search")
+            && entry.Error is not null
+        );
         var other = host.Services.GetRequiredService<IOptions<OtherOptions>>().Value;
         Assert.True(other.Enabled);
         Assert.Equal(["configure", "post-configure"], other.Stages);
@@ -294,14 +317,19 @@ public sealed class RemoteOptionsTests
         Assert.Equal(55, exposed.MaxResults);
 
         foreach (
-            var invalid in new[]
+            var (invalid, stage, key, detail) in new[]
             {
-                "{bad",
-                """{"timeoutMs":1500}""",
-                """{"maxResults":"55","timeoutMs":1500}""",
-                """{"maxResults":-1,"timeoutMs":1500}""",
-                """{"maxResults":200,"timeoutMs":1500}""",
-                """{"maxResults":77,"timeoutMs":1500}""",
+                ("{bad", "ReadJson", "$", ""),
+                ("""{"timeoutMs":1500}""", "ReadJson", "$", ""),
+                ("""{"maxResults":"55","timeoutMs":1500}""", "ReadJson", "$.maxResults", ""),
+                ("""{"maxResults":-1,"timeoutMs":1500}""", "Validate", "Search", "MaxResults"),
+                (
+                    """{"maxResults":200,"timeoutMs":1500}""",
+                    "Validate",
+                    "Search:MaxResults",
+                    "SearchTimeoutBudget"
+                ),
+                ("""{"maxResults":77,"timeoutMs":1500}""", "Validate", "Search:MaxResults", ""),
             }
         )
         {
@@ -309,6 +337,7 @@ public sealed class RemoteOptionsTests
                 .GetSections()
                 .Single(section => section.Section == "Search")
                 .TransportUpdateUtc;
+            var logged = errors.Entries.Count;
             await upstream.Send(Envelope(invalid));
             await Eventually(() =>
                 status
@@ -319,6 +348,18 @@ public sealed class RemoteOptionsTests
                         && section.DegradedSinceUtc is not null
                     )
             );
+            await Eventually(() => errors.Entries.Count > logged);
+            var rejection = errors.Entries.Skip(logged).First();
+            Assert.Equal("OptionsRejected", rejection.EventId.Name);
+            Assert.Equal("search-service", rejection.Fields["ServiceKey"]);
+            Assert.Equal("Search", rejection.Fields["Section"]);
+            Assert.Equal("search", rejection.Fields["FlagKey"]);
+            Assert.Equal(stage, rejection.Fields["Stage"]);
+            Assert.Equal(key, rejection.Fields["ConfigurationKey"]);
+            Assert.Equal(FeatBitOptionsSource.FeatBit, rejection.Fields["Source"]);
+            Assert.Equal(ReasonKind.Fallthrough, rejection.Fields["EvaluationKind"]);
+            Assert.Equal("on", rejection.Fields["VariationId"]);
+            Assert.Contains(detail, rejection.Fields["FailureDetail"]?.ToString() ?? "");
             Assert.Same(exposed, options.CurrentValue);
             Assert.False(received.Reader.TryRead(out _));
         }
@@ -345,6 +386,76 @@ public sealed class RemoteOptionsTests
         await Eventually(() => singleton.Current.MaxResults == 51);
         Assert.False(received.Reader.TryRead(out _));
         Assert.Equal("9", builder.Configuration["Search:Values:0"]);
+
+        var accepted = options.CurrentValue;
+        await upstream.Send(
+            Envelope("""{"maxResults":52,"timeoutMs":1500}""", flagKey: "outside-prod")
+        );
+        await Eventually(() =>
+            errors.Entries.Any(entry =>
+                Equals(entry.Fields.GetValueOrDefault("ErrorCode"), "FlagNotFound")
+                && Equals(entry.Fields["FlagKey"], "search")
+            )
+        );
+        Assert.Same(accepted, options.CurrentValue);
+        await upstream.Send(Envelope("""{"maxResults":52,"timeoutMs":1500}"""));
+        await Eventually(() => singleton.Current.MaxResults == 52);
+        Assert.False(
+            host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping.IsCancellationRequested
+        );
+        Assert.DoesNotContain(errors.Entries, entry =>
+            (entry.Error?.ToString() ?? "").Contains("private-payload", StringComparison.Ordinal)
+        );
+        await host.StopAsync();
+    }
+
+    [Fact]
+    public async Task LocalReloadLogsRejectedOverrideAndConfigureFailureAndAppliesCorrection()
+    {
+        var builder = CreateHost();
+        builder.Configuration["FFlagConfiguration:Enabled"] = "false";
+        var overrides = new ConfigurationManager();
+        var errors = new ConfigurationErrors();
+        builder.Logging.AddProvider(errors);
+        builder.AddFeatBitRemoteConfiguration().AddOverrideConfiguration(overrides);
+        Register(builder);
+        builder.Services.PostConfigure<SearchOptions>(options =>
+        {
+            if (options.MaxResults == 88)
+            {
+                throw new InvalidOperationException("private-configurator-payload");
+            }
+        });
+
+        var host = builder.Build();
+        await using var lifetime = (IAsyncDisposable)host;
+        await host.StartAsync();
+        var options = host.Services.GetRequiredService<IOptionsMonitor<SearchOptions>>();
+        var initial = options.CurrentValue;
+
+        overrides["Search:MaxResults"] = "bad integer";
+        ((IConfigurationRoot)overrides).Reload();
+        await Eventually(() => errors.Entries.Count == 1);
+        var invalidOverride = Assert.Single(errors.Entries);
+        Assert.Equal("ApplyOverrides", invalidOverride.Fields["Stage"]);
+        Assert.Equal("ConvertOverrideValue", invalidOverride.Fields["Rule"]);
+        Assert.Equal("Search:MaxResults", invalidOverride.Fields["ConfigurationKey"]);
+        Assert.Equal("search", invalidOverride.Fields["FlagKey"]);
+        Assert.Same(initial, options.CurrentValue);
+
+        overrides["Search:MaxResults"] = "88";
+        ((IConfigurationRoot)overrides).Reload();
+        await Eventually(() => errors.Entries.Count == 2);
+        var configuratorFailure = errors.Entries.Last();
+        Assert.Equal("ConfigureOptions", configuratorFailure.Fields["Stage"]);
+        Assert.NotNull(configuratorFailure.Error);
+        Assert.DoesNotContain("private-configurator-payload", configuratorFailure.Error.ToString());
+        Assert.Same(initial, options.CurrentValue);
+
+        overrides["Search:MaxResults"] = "25";
+        ((IConfigurationRoot)overrides).Reload();
+        await Eventually(() => options.CurrentValue.MaxResults == 25);
+        Assert.Equal("25", builder.Configuration["Search:MaxResults"]);
         await host.StopAsync();
     }
 
@@ -446,15 +557,14 @@ public sealed class RemoteOptionsTests
         return builder;
     }
 
-    private static void Register(IHostApplicationBuilder builder) =>
+    private static void Register(IHostApplicationBuilder builder, string flagKey = "search") =>
         builder
-            .AddFeatBitOptions<SearchOptions>("Search", "search")
+            .AddFeatBitOptions<SearchOptions>("Search", flagKey)
             .ValidateDataAnnotations()
-            .Validate(
-                options => options.MaxResults * 15 < options.TimeoutMs,
-                "Search exceeds the timeout."
+            .ValidateRule("SearchTimeoutBudget", nameof(SearchOptions.MaxResults), options =>
+                options.MaxResults * 15 < options.TimeoutMs
             )
-            .Validate(options =>
+            .ValidateRule("SearchSafety", nameof(SearchOptions.MaxResults), options =>
                 options.MaxResults == 77
                     ? throw new InvalidOperationException("private-payload")
                     : true
@@ -470,7 +580,7 @@ public sealed class RemoteOptionsTests
         }
     }
 
-    private static string Envelope(string json, bool enabled = true) =>
+    private static string Envelope(string json, bool enabled = true, string flagKey = "search") =>
         JsonSerializer.Serialize(
             new
             {
@@ -482,7 +592,7 @@ public sealed class RemoteOptionsTests
                     {
                         new
                         {
-                            key = "search",
+                            key = flagKey,
                             variationType = "json",
                             variations = new[]
                             {
@@ -548,6 +658,43 @@ public sealed class RemoteOptionsTests
     {
         public SearchOptions Current => settings.Value;
     }
+
+    private sealed class ConfigurationErrors : ILoggerProvider, ILogger
+    {
+        public ConcurrentQueue<ConfigurationError> Entries { get; } = new();
+
+        public ILogger CreateLogger(string categoryName) =>
+            categoryName == "MonixOne.FFlag"
+                ? this
+                : Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+
+        public bool IsEnabled(LogLevel logLevel) => logLevel == LogLevel.Error;
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter
+        )
+        {
+            if (IsEnabled(logLevel) && state is IEnumerable<KeyValuePair<string, object?>> fields)
+            {
+                Entries.Enqueue(new(eventId, fields.ToDictionary(), exception));
+            }
+        }
+
+        public void Dispose() { }
+    }
+
+    private sealed record ConfigurationError(
+        EventId EventId,
+        IReadOnlyDictionary<string, object?> Fields,
+        Exception? Error
+    );
 
     private sealed class StreamServer(WebApplication app, string endpoint, Channel<string> messages)
         : IAsyncDisposable

@@ -16,7 +16,7 @@ internal static class OptionsDocument
         TypeInfoResolver = new DefaultJsonTypeInfoResolver(),
     };
 
-    public static T Read<T>(string json, IConfigurationSection overrides)
+    public static T Read<T>(string json)
         where T : class
     {
         if (json.Length > MaxLength)
@@ -32,7 +32,7 @@ internal static class OptionsDocument
 
         CheckKeys(document.RootElement);
         // Deserialize before overrides to enforce the remote contract, including required members.
-        return ApplyOverrides(document.RootElement.Deserialize<T>(Serializer)!, overrides);
+        return document.RootElement.Deserialize<T>(Serializer)!;
     }
 
     public static T ApplyOverrides<T>(T value, IConfigurationSection overrides)
@@ -89,7 +89,18 @@ internal static class OptionsDocument
     {
         if (overrides.Value is not null)
         {
-            return JsonSerializer.SerializeToNode(overrides.Get(type), type, Serializer);
+            try
+            {
+                return JsonSerializer.SerializeToNode(overrides.Get(type), type, Serializer);
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                throw new OptionsRejection(
+                    "ApplyOverrides",
+                    "OptionsConfigurationFailed",
+                    [new("ConvertOverrideValue", overrides.Path, error)]
+                );
+            }
         }
 
         type = Nullable.GetUnderlyingType(type) ?? type;
@@ -174,8 +185,10 @@ internal static class OptionsDocument
                         || index > array.Count
                     )
                     {
-                        throw new InvalidOperationException(
-                            "Collection override indices must be consecutive and zero-based."
+                        throw new OptionsRejection(
+                            "ApplyOverrides",
+                            "OptionsConfigurationFailed",
+                            [new("ConsecutiveZeroBasedIndices", child.Path)]
                         );
                     }
 
