@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>MonixOne.FFlag</PackageId>
+    <Version>0.1.0</Version>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <Authors>MonixOne</Authors>
+    <Description>Deliver validated remote configuration to ASP.NET Core and .NET Worker services with FeatBit JSON flags. Hot-reload Microsoft.Extensions.Options, apply deployment overrides, and retain the last valid settings when updates fail.</Description>
+    <PackageTags>featbit;feature-flags;configuration;options;aspnetcore;dotnet</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/Shulyakovskiy/MonixOne.FFlag</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/Shulyakovskiy/MonixOne.FFlag</RepositoryUrl>
+    <PackageIcon>nuget-icon.png</PackageIcon>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
+    <None Include="../../assets/nuget-icon.png" Pack="true" PackagePath="/" />
+    <PackageReference Include="FeatBit.ServerSdk" Version="[2.1.1]" />
+    <PackageReference Include="Microsoft.Extensions.Configuration.Binder" Version="8.0.2" />
+    <PackageReference Include="Microsoft.Extensions.Configuration.CommandLine" Version="8.0.0" />
+    <PackageReference
+      Include="Microsoft.Extensions.Configuration.EnvironmentVariables"
+      Version="8.0.0"
+    />
+    <PackageReference
+      Include="Microsoft.Extensions.Diagnostics.HealthChecks.Abstractions"
+      Version="8.0.0"
+    />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="8.0.0" />
+    <PackageReference Include="Microsoft.Extensions.Options.DataAnnotations" Version="8.0.0" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+current=$(git config --get --default '' core.hooksPath)
+if [ -n "$current" ] && [ "$current" != .githooks ]; then
+    printf '%s\n' "Уже настроен core.hooksPath ($current). Подключи .githooks/pre-commit в существующий hook." >&2
+    exit 1
+fi
+
+dotnet tool restore
+git config --local core.hooksPath .githooks

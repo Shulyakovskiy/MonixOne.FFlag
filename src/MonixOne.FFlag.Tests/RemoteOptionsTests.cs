@@ -1,0 +1,631 @@
+using System.ComponentModel.DataAnnotations;
+using System.Net;
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Channels;
+using FeatBit.Sdk.Server;
+using FeatBit.Sdk.Server.Evaluation;
+using FeatBit.Sdk.Server.Model;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using MonixOne.FFlag;
+using Xunit;
+
+namespace MonixOne.FFlag.Tests;
+
+public sealed class RemoteOptionsTests
+{
+    [Fact]
+    public async Task DisabledUsesLocalOptionsAndNeverCreatesClient()
+    {
+        var builder = CreateHost();
+        builder.Configuration["FFlagConfiguration:Enabled"] = "false";
+        var remote = builder.AddFeatBitRemoteConfiguration();
+        Assert.Same(remote, builder.AddFeatBitRemoteConfiguration());
+        var calls = 0;
+        remote.UseClientFactory(
+            (_, _, _) =>
+            {
+                Interlocked.Increment(ref calls);
+                throw new InvalidOperationException();
+            }
+        );
+        Register(builder);
+        var ordinaryConfiguration = new ConfigurationManager();
+        ordinaryConfiguration["Ordinary:Enabled"] = "true";
+        ordinaryConfiguration["Named:MaxResults"] = "80";
+        builder
+            .Services.AddOptions<OtherOptions>()
+            .Bind(ordinaryConfiguration.GetSection("Ordinary"));
+        builder
+            .Services.AddOptions<SearchOptions>("named")
+            .Bind(ordinaryConfiguration.GetSection("Named"));
+
+        var host = builder.Build();
+        await using var hostLifetime = (IAsyncDisposable)host;
+        await host.StartAsync();
+        var services = host.Services;
+        Assert.Equal(0, calls);
+        Assert.Equal(20, services.GetRequiredService<IOptions<SearchOptions>>().Value.MaxResults);
+        Assert.Equal(
+            80,
+            services.GetRequiredService<IOptionsMonitor<SearchOptions>>().Get("named").MaxResults
+        );
+        Assert.True(services.GetRequiredService<IOptions<OtherOptions>>().Value.Enabled);
+        var status = services.GetRequiredService<FeatBitRemoteStatus>();
+        Assert.Null(status.Client);
+        Assert.Equal(FeatBitOptionsSource.Local, Assert.Single(status.GetSections()).Source);
+        Assert.Equal(
+            HealthStatus.Healthy,
+            (await new FeatBitRemoteReadiness(status).CheckHealthAsync(new())).Status
+        );
+        await host.StopAsync();
+    }
+
+    [Fact]
+    public void ConflictingRegistrationsFailImmediately()
+    {
+        var builder = CreateHost();
+        var remote = builder.AddFeatBitRemoteConfiguration("FeatureDelivery");
+        Assert.IsType<OptionsBuilder<SearchOptions>>(
+            builder.AddFeatBitOptions<SearchOptions>("Search", "one")
+        );
+        builder.AddFeatBitOptions<SearchOptions>("search", "one");
+        Assert.Throws<InvalidOperationException>(() =>
+            remote.AddOptions<SearchOptions>("Search", "two")
+        );
+        Assert.Throws<InvalidOperationException>(() =>
+            remote.AddOptions<OtherOptions>("Search:Part", "two")
+        );
+        Assert.Throws<InvalidOperationException>(() =>
+            remote.AddOptions<OtherOptions>("FeatureDelivery:Key", "two")
+        );
+    }
+
+    [Fact]
+    public async Task StartupErrorsIdentifySettingsWithoutValues()
+    {
+        var builder = CreateHost();
+        builder.Configuration["FFlagConfiguration:StreamingUri"] = "https://invalid.test";
+        Register(builder);
+        var host = builder.Build();
+        await using var hostLifetime = (IAsyncDisposable)host;
+        var error = await Assert.ThrowsAsync<OptionsValidationException>(() => host.StartAsync());
+        Assert.Contains("EnvSecret", error.Message);
+        Assert.Contains("StreamingUri", error.Message);
+
+        var fallback = CreateHost();
+        fallback.Configuration["FFlagConfiguration:Enabled"] = "false";
+        fallback.Configuration["Search:MaxResults"] = "-1";
+        Register(fallback);
+        var invalid = fallback.Build();
+        await using var invalidLifetime = (IAsyncDisposable)invalid;
+        error = await Assert.ThrowsAsync<OptionsValidationException>(() => invalid.StartAsync());
+        Assert.Contains("Search", error.Message);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NativeClientFactoryIsSharedAndHonorsOwnership(bool ownsClient)
+    {
+        var builder = CreateHost();
+        builder.Configuration["FFlagConfiguration:Mode"] = "Offline";
+        var calls = 0;
+        builder
+            .AddFeatBitRemoteConfiguration()
+            .UseClientFactory(
+                (services, options, cancellationToken) =>
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    Assert.NotNull(services.GetRequiredService<ILoggerFactory>());
+                    Assert.True(options.Offline);
+                    Interlocked.Increment(ref calls);
+                    return ValueTask.FromResult<IFbClient>(new FbClient(options));
+                },
+                ownsClient
+            );
+        Register(builder);
+        builder.AddFeatBitOptions<OtherOptions>("Other", "other");
+
+        var host = builder.Build();
+        await using var lifetime = (IAsyncDisposable)host;
+        await host.StartAsync();
+        var status = host.Services.GetRequiredService<FeatBitRemoteStatus>();
+        var native = Assert.IsType<FbClient>(status.Client);
+        try
+        {
+            Assert.Equal(1, calls);
+            Assert.Equal(2, status.GetSections().Count);
+            Assert.Same(native, status.NativeClient);
+            await host.StopAsync();
+            Assert.Equal(ownsClient ? FbClientStatus.Closed : FbClientStatus.Ready, native.Status);
+            Assert.Null(status.Client);
+        }
+        finally
+        {
+            if (!ownsClient)
+            {
+                await native.CloseAsync();
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(true, ReasonKind.Fallthrough, 50)]
+    [InlineData(false, ReasonKind.Off, 60)]
+    public async Task WebHostUsesRealSdkOfflineBootstrap(
+        bool enabled,
+        ReasonKind reason,
+        int expected
+    )
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.Configuration.AddInMemoryCollection(
+            new Dictionary<string, string?>
+            {
+                ["FFlagConfiguration:Mode"] = "Offline",
+                ["Search:MaxResults"] = "20",
+                ["Search:TimeoutMs"] = "2000",
+            }
+        );
+        builder.WebHost.ConfigureKestrel(server => server.Listen(IPAddress.Loopback, 0));
+        builder
+            .AddFeatBitRemoteConfiguration()
+            .ConfigureSdk(options =>
+                options
+                    .DisableEvents(true)
+                    .UseJsonBootstrapProvider(
+                        Envelope("""{"maxResults":50,"timeoutMs":1500}""", enabled)
+                    )
+            );
+        Register(builder);
+
+        await using var app = builder.Build();
+        await app.StartAsync();
+        var applied = app.Services.GetRequiredService<IOptions<SearchOptions>>().Value;
+        Assert.Equal(expected, applied.MaxResults);
+        var status = app.Services.GetRequiredService<FeatBitRemoteStatus>();
+        var native = Assert.IsType<FbClient>(status.Client);
+        Assert.Same(native, status.NativeClient);
+        Assert.Equal(
+            reason,
+            native.StringVariationDetail("search", FbUser.Builder("another-user").Build(), "").Kind
+        );
+        native.Track(FbUser.Builder("another-user").Build(), "external", 2);
+        Assert.Same(applied, app.Services.GetRequiredService<IOptions<SearchOptions>>().Value);
+        Assert.Equal(
+            FeatBitOptionsSource.OfflineBootstrap,
+            Assert.Single(status.GetSections()).Source
+        );
+        await app.StopAsync();
+        Assert.Equal(FbClientStatus.Closed, native.Status);
+    }
+
+    [Fact]
+    public async Task RealSdkStreamPublishesAtomicSnapshotsAndRetainsLastGoodOnInvalidData()
+    {
+        await using var upstream = await StreamServer.StartAsync();
+        var builder = CreateHost(["--Search:TimeoutMs=2500"]);
+        builder.Configuration["FFlagConfiguration:EnvSecret"] = "fixture-secret";
+        builder.Configuration["FFlagConfiguration:StreamingUri"] = upstream.StreamingUri;
+        builder.Configuration["FFlagConfiguration:EventUri"] = upstream.EventUri;
+        builder.Configuration["FFlagConfiguration:StartupWait"] = "00:00:00";
+        builder.Configuration.AddInMemoryCollection(
+            new Dictionary<string, string?>
+            {
+                ["Search:Values:0"] = "3",
+                ["Search:Values:1"] = "4",
+                ["Search:Note"] = "local",
+            }
+        );
+        var independent = new ConfigurationManager();
+        independent["Search:MaxResults"] = "80";
+        builder
+            .AddFeatBitRemoteConfiguration()
+            .AddOverrideConfiguration(independent)
+            .ConfigureSdk(sdk => sdk.DisableEvents(true));
+        Register(builder);
+        builder
+            .AddFeatBitOptions<OtherOptions>("Other", "other")
+            .Configure(options => options.Stages.Add("configure"))
+            .PostConfigure(options => options.Stages.Add("post-configure"))
+            .Validate(options => options.Stages.SequenceEqual(["configure", "post-configure"]));
+        builder.Services.AddSingleton<SearchConsumer>();
+
+        var host = builder.Build();
+        await using var hostLifetime = (IAsyncDisposable)host;
+        await host.StartAsync();
+        var options = host.Services.GetRequiredService<IOptionsMonitor<SearchOptions>>();
+        var status = host.Services.GetRequiredService<FeatBitRemoteStatus>();
+        var singleton = host.Services.GetRequiredService<SearchConsumer>();
+        await using var scope = host.Services.CreateAsyncScope();
+        var old = scope.ServiceProvider.GetRequiredService<IOptionsSnapshot<SearchOptions>>();
+        Assert.Equal(80, old.Value.MaxResults);
+        Assert.Equal([3, 4], old.Value.Values);
+
+        using var brokenSubscriber = options.OnChange(
+            (_, _) => throw new InvalidOperationException("private-payload")
+        );
+        var received = Channel.CreateUnbounded<SearchOptions>();
+        using var subscription = options.OnChange((value, _) => received.Writer.TryWrite(value));
+        await upstream.Send(
+            Envelope("""{"maxResults":50,"timeoutMs":1500,"values":[1,2],"note":"remote"}""")
+        );
+        var first = await received.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Same(first, options.CurrentValue);
+        Assert.Same(first, singleton.Current);
+        Assert.Equal(80, first.MaxResults);
+        Assert.Equal(2500, first.TimeoutMs);
+        Assert.Equal([1, 2], first.Values);
+        var other = host.Services.GetRequiredService<IOptions<OtherOptions>>().Value;
+        Assert.True(other.Enabled);
+        Assert.Equal(["configure", "post-configure"], other.Stages);
+
+        var firstTransport = status
+            .GetSections()
+            .Single(section => section.Section == "Search")
+            .TransportUpdateUtc;
+        await upstream.Send(
+            Envelope("""{"maxResults":55,"timeoutMs":1500,"values":[1,2],"note":"remote"}""")
+        );
+        await Eventually(() =>
+            status
+                .GetSections()
+                .Any(section =>
+                    section.Section == "Search" && section.TransportUpdateUtc != firstTransport
+                )
+        );
+        independent["Search:MaxResults"] = null;
+        ((IConfigurationRoot)independent).Reload();
+        var exposed = await received
+            .Reader.ReadAsync()
+            .AsTask()
+            .WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(55, exposed.MaxResults);
+
+        foreach (
+            var invalid in new[]
+            {
+                "{bad",
+                """{"timeoutMs":1500}""",
+                """{"maxResults":"55","timeoutMs":1500}""",
+                """{"maxResults":-1,"timeoutMs":1500}""",
+                """{"maxResults":200,"timeoutMs":1500}""",
+                """{"maxResults":77,"timeoutMs":1500}""",
+            }
+        )
+        {
+            var before = status
+                .GetSections()
+                .Single(section => section.Section == "Search")
+                .TransportUpdateUtc;
+            await upstream.Send(Envelope(invalid));
+            await Eventually(() =>
+                status
+                    .GetSections()
+                    .Any(section =>
+                        section.Section == "Search"
+                        && section.TransportUpdateUtc != before
+                        && section.DegradedSinceUtc is not null
+                    )
+            );
+            Assert.Same(exposed, options.CurrentValue);
+            Assert.False(received.Reader.TryRead(out _));
+        }
+
+        await upstream.Send(
+            Envelope("""{"maxResults":51,"timeoutMs":1500,"values":[9]}""", enabled: false)
+        );
+        var off = await received.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(60, off.MaxResults);
+        Assert.Empty(off.Values);
+        Assert.Null(off.Note);
+        Assert.Empty(builder.Configuration.GetSection("Search:Values").GetChildren());
+        Assert.Null(builder.Configuration["Search:Values:1"]);
+        Assert.Null(builder.Configuration["Search:Note"]);
+        Assert.Equal(80, old.Value.MaxResults);
+        await using var newScope = host.Services.CreateAsyncScope();
+        Assert.Same(
+            off,
+            newScope.ServiceProvider.GetRequiredService<IOptionsSnapshot<SearchOptions>>().Value
+        );
+
+        subscription!.Dispose();
+        await upstream.Send(Envelope("""{"maxResults":51,"timeoutMs":1500,"values":[9]}"""));
+        await Eventually(() => singleton.Current.MaxResults == 51);
+        Assert.False(received.Reader.TryRead(out _));
+        Assert.Equal("9", builder.Configuration["Search:Values:0"]);
+        await host.StopAsync();
+    }
+
+    [Fact]
+    public async Task CacheRestoresValidatedRemoteDocumentAndRejectsOtherEnvironmentOrCorruption()
+    {
+        await using var upstream = await StreamServer.StartAsync();
+        var directory = Directory.CreateTempSubdirectory("fflag-test-");
+        try
+        {
+            var builder = CacheHost(directory.FullName, upstream);
+            var host = builder.Build();
+            await using ((IAsyncDisposable)host)
+            {
+                await host.StartAsync();
+                await upstream.Send(Envelope("""{"maxResults":50,"timeoutMs":1500}"""));
+                var status = host.Services.GetRequiredService<FeatBitRemoteStatus>();
+                await Eventually(() =>
+                    status
+                        .GetSections()
+                        .Any(section => section.Source == FeatBitOptionsSource.FeatBit)
+                    && Directory.GetFiles(directory.FullName, "*.json").Length == 1
+                );
+                await host.StopAsync();
+            }
+
+            var file = Assert.Single(Directory.GetFiles(directory.FullName, "*.json"));
+            Assert.DoesNotContain("fixture-secret", File.ReadAllText(file));
+            var restored = CacheHost(directory.FullName, upstream).Build();
+            await using ((IAsyncDisposable)restored)
+            {
+                var value = restored.Services.GetRequiredService<IOptions<SearchOptions>>().Value;
+                Assert.Equal(50, value.MaxResults);
+                Assert.Equal(
+                    FeatBitOptionsSource.DiskCache,
+                    Assert
+                        .Single(
+                            restored
+                                .Services.GetRequiredService<FeatBitRemoteStatus>()
+                                .GetSections()
+                        )
+                        .Source
+                );
+            }
+
+            var different = CacheHost(directory.FullName, upstream);
+            different.Configuration["FFlagConfiguration:CacheEnvironmentKey"] = "other-environment";
+            var otherEnvironment = different.Build();
+            await using ((IAsyncDisposable)otherEnvironment)
+            {
+                Assert.Equal(
+                    20,
+                    otherEnvironment
+                        .Services.GetRequiredService<IOptions<SearchOptions>>()
+                        .Value.MaxResults
+                );
+            }
+
+            File.WriteAllText(file, "{}");
+            var broken = CacheHost(directory.FullName, upstream).Build();
+            await using var brokenLifetime = (IAsyncDisposable)broken;
+            Assert.Equal(
+                20,
+                broken.Services.GetRequiredService<IOptions<SearchOptions>>().Value.MaxResults
+            );
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    private static HostApplicationBuilder CacheHost(string directory, StreamServer upstream)
+    {
+        var builder = CreateHost();
+        builder.Configuration["FFlagConfiguration:EnvSecret"] = "fixture-secret";
+        builder.Configuration["FFlagConfiguration:StreamingUri"] = upstream.StreamingUri;
+        builder.Configuration["FFlagConfiguration:EventUri"] = upstream.EventUri;
+        builder.Configuration["FFlagConfiguration:StartupWait"] = "00:00:00";
+        builder.Configuration["FFlagConfiguration:CacheDirectory"] = directory;
+        builder.Configuration["FFlagConfiguration:CacheEnvironmentKey"] = "loopback-test";
+        builder.AddFeatBitRemoteConfiguration().ConfigureSdk(sdk => sdk.DisableEvents(true));
+        Register(builder);
+        return builder;
+    }
+
+    private static HostApplicationBuilder CreateHost(string[]? args = null)
+    {
+        var builder = Host.CreateApplicationBuilder(args);
+        builder.Configuration.AddInMemoryCollection(
+            new Dictionary<string, string?>
+            {
+                ["Search:MaxResults"] = "20",
+                ["Search:TimeoutMs"] = "2000",
+                ["FFlagConfiguration:ServiceKey"] = "search-service",
+                ["FFlagConfiguration:RefreshInterval"] = "00:00:00.050",
+            }
+        );
+        return builder;
+    }
+
+    private static void Register(IHostApplicationBuilder builder) =>
+        builder
+            .AddFeatBitOptions<SearchOptions>("Search", "search")
+            .ValidateDataAnnotations()
+            .Validate(
+                options => options.MaxResults * 15 < options.TimeoutMs,
+                "Search exceeds the timeout."
+            )
+            .Validate(options =>
+                options.MaxResults == 77
+                    ? throw new InvalidOperationException("private-payload")
+                    : true
+            )
+            .ValidateOnStart();
+
+    private static async Task Eventually(Func<bool> ready)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (!ready())
+        {
+            await Task.Delay(20, deadline.Token);
+        }
+    }
+
+    private static string Envelope(string json, bool enabled = true) =>
+        JsonSerializer.Serialize(
+            new
+            {
+                messageType = "data-sync",
+                data = new
+                {
+                    eventType = "full",
+                    featureFlags = new[]
+                    {
+                        new
+                        {
+                            key = "search",
+                            variationType = "json",
+                            variations = new[]
+                            {
+                                new { id = "on", value = json },
+                                new
+                                {
+                                    id = "off",
+                                    value = """{"maxResults":60,"timeoutMs":1600,"values":[]}""",
+                                },
+                            },
+                            targetUsers = Array.Empty<object>(),
+                            rules = Array.Empty<object>(),
+                            isEnabled = enabled,
+                            disabledVariationId = "off",
+                            fallthrough = new
+                            {
+                                variations = new[] { new { id = "on", rollout = new[] { 0, 1 } } },
+                            },
+                            isArchived = false,
+                            updatedAt = DateTimeOffset.UtcNow,
+                        },
+                        new
+                        {
+                            key = "other",
+                            variationType = "json",
+                            variations = new[]
+                            {
+                                new { id = "on", value = """{"enabled":true}""" },
+                            },
+                            targetUsers = Array.Empty<object>(),
+                            rules = Array.Empty<object>(),
+                            isEnabled = true,
+                            disabledVariationId = "on",
+                            fallthrough = new
+                            {
+                                variations = new[] { new { id = "on", rollout = new[] { 0, 1 } } },
+                            },
+                            isArchived = false,
+                            updatedAt = DateTimeOffset.UtcNow,
+                        },
+                    },
+                    segments = Array.Empty<object>(),
+                },
+            }
+        );
+
+    public sealed class SearchOptions
+    {
+        [Range(1, 200)]
+        public required int MaxResults { get; init; }
+        public required int TimeoutMs { get; init; }
+        public int[] Values { get; init; } = [];
+        public string? Note { get; init; }
+    }
+
+    public sealed class OtherOptions
+    {
+        public bool Enabled { get; init; }
+        public List<string> Stages { get; init; } = [];
+    }
+
+    private sealed class SearchConsumer(IOptions<SearchOptions> settings)
+    {
+        public SearchOptions Current => settings.Value;
+    }
+
+    private sealed class StreamServer(WebApplication app, string endpoint, Channel<string> messages)
+        : IAsyncDisposable
+    {
+        public string EventUri => endpoint;
+        public string StreamingUri => "ws" + endpoint["http".Length..];
+
+        public ValueTask Send(string message) => messages.Writer.WriteAsync(message);
+
+        public static async Task<StreamServer> StartAsync()
+        {
+            var messages = Channel.CreateUnbounded<string>();
+            var builder = WebApplication.CreateBuilder();
+            builder.Logging.AddFilter("Microsoft.AspNetCore.Hosting.Diagnostics", LogLevel.Warning);
+            builder.WebHost.ConfigureKestrel(server => server.Listen(IPAddress.Loopback, 0));
+            var app = builder.Build();
+            app.UseWebSockets();
+            app.Run(async context =>
+            {
+                if (!context.WebSockets.IsWebSocketRequest)
+                {
+                    context.Response.StatusCode = 404;
+                    return;
+                }
+
+                using var socket = await context.WebSockets.AcceptWebSocketAsync();
+                var cancellation = context.RequestAborted;
+                var buffer = new byte[2048];
+                try
+                {
+                    await socket.ReceiveAsync(buffer.AsMemory(), cancellation);
+                    var close = socket.ReceiveAsync(buffer.AsMemory(), cancellation).AsTask();
+                    while (!close.IsCompleted)
+                    {
+                        var next = messages.Reader.WaitToReadAsync(cancellation).AsTask();
+                        if (await Task.WhenAny(next, close) == close || !await next)
+                        {
+                            break;
+                        }
+
+                        if (messages.Reader.TryRead(out var message))
+                        {
+                            await socket.SendAsync(
+                                Encoding.UTF8.GetBytes(message).AsMemory(),
+                                WebSocketMessageType.Text,
+                                true,
+                                cancellation
+                            );
+                        }
+                    }
+
+                    if (socket.State == WebSocketState.CloseReceived)
+                    {
+                        await socket.CloseOutputAsync(
+                            WebSocketCloseStatus.NormalClosure,
+                            null,
+                            cancellation
+                        );
+                    }
+                }
+                catch (Exception error)
+                    when (error is OperationCanceledException or WebSocketException)
+                {
+                    // The client may terminate the connection during host shutdown.
+                }
+            });
+            await app.StartAsync();
+            var addresses = app
+                .Services.GetRequiredService<IServer>()
+                .Features.Get<IServerAddressesFeature>()!;
+            return new StreamServer(app, Assert.Single(addresses.Addresses), messages);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            messages.Writer.TryComplete();
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+}
