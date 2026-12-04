@@ -126,7 +126,7 @@ public sealed class FeatBitOptions
     public TimeSpan CacheMaxAge { get; set; } = TimeSpan.FromHours(24);
 
     /// <summary>
-    /// Минимальный интервал между повторными предупреждениями одной категории.
+    /// Минимальный интервал между повторными сообщениями об одном сбое при фоновой проверке.
     /// </summary>
     public TimeSpan WarningInterval { get; set; } = TimeSpan.FromMinutes(1);
 
@@ -141,6 +141,32 @@ public sealed class FeatBitOptions
 /// </summary>
 public static class FeatBitOptionsExtensions
 {
+    /// <summary>
+    /// Регистрирует проверку с идентификатором правила и ключом для диагностики.
+    /// </summary>
+    /// <param name="builder">Builder опций.</param>
+    /// <param name="rule">Стабильный идентификатор правила без значений настроек.</param>
+    /// <param name="configurationKey">Путь к ключу относительно секции без значения ключа.</param>
+    /// <param name="predicate">Проверка эффективных опций.</param>
+    public static OptionsBuilder<T> ValidateRule<T>(
+        this OptionsBuilder<T> builder,
+        string rule,
+        string configurationKey,
+        Func<T, bool> predicate
+    )
+        where T : class
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentException.ThrowIfNullOrWhiteSpace(rule);
+        ArgumentException.ThrowIfNullOrWhiteSpace(configurationKey);
+        ArgumentNullException.ThrowIfNull(predicate);
+
+        builder.Services.AddSingleton<IValidateOptions<T>>(
+            new NamedOptionsRule<T>(builder.Name, rule, configurationKey, predicate)
+        );
+        return builder;
+    }
+
     /// <summary>
     /// Связывает тип настроек, секцию хоста и FeatBit JSON-флаг.
     /// </summary>

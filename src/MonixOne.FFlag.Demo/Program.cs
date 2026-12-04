@@ -14,9 +14,8 @@ if (builder.Configuration["FFlagConfiguration:OfflineBootstrapFile"] is { Length
 builder
     .AddFeatBitOptions<SearchOptions>("Search", "location-search-settings")
     .ValidateDataAnnotations()
-    .Validate(
-        options => options.MaxResults * 5 < options.TimeoutMs,
-        "Search exceeds the timeout budget."
+    .ValidateRule("SearchTimeoutBudget", nameof(SearchOptions.MaxResults), options =>
+        options.MaxResults * 5 < options.TimeoutMs
     )
     .ValidateOnStart();
 

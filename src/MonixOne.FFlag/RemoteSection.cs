@@ -9,12 +9,12 @@ namespace MonixOne.FFlag;
 
 internal interface IRemoteSection
 {
+    string Section { get; }
     string FlagKey { get; }
     FeatBitSectionStatus? Status { get; }
     void Initialize();
     bool Reconcile(
-        string? json,
-        string? deliveryError,
+        FlagEvaluation evaluation,
         bool configurationChanged,
         bool useLocal,
         DateTimeOffset? transportUpdate
@@ -41,9 +41,9 @@ internal sealed class RemoteSection<T> : IRemoteSection
     private string? _acceptedRemote;
     private bool _requiresRevalidation;
     private DateTimeOffset? _lastCached;
-    private DateTimeOffset _lastWarning;
-    private string? _lastWarningCode;
-    private int _suppressedWarnings;
+    private DateTimeOffset _lastRejection;
+    private string? _lastRejectionCode;
+    private int _suppressedRejections;
 
     public RemoteSection(
         IServiceProvider services,
@@ -59,7 +59,7 @@ internal sealed class RemoteSection<T> : IRemoteSection
         _log = services.GetRequiredService<ILoggerFactory>().CreateLogger("MonixOne.FFlag");
         Section = section;
         FlagKey = flagKey;
-        if (_options.Mode == FeatBitMode.Online && _options.CacheDirectory is not null)
+        if (_options is { Mode: FeatBitMode.Online, CacheDirectory: not null })
         {
             _cache = new RemoteDocumentCache(registration, _options, section, flagKey, typeof(T));
         }
@@ -114,18 +114,22 @@ internal sealed class RemoteSection<T> : IRemoteSection
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
-            _log.LogWarning(
+            _log.LogError(
                 new EventId(104, "OptionsSubscriberFailed"),
                 new SafeRemoteException(error),
-                "Options subscriber failed for {Section}; the accepted snapshot remains active.",
-                Section
+                "{Stage} failed for {ServiceKey} {Section} {FlagKey} at revision {Revision}. Subscriber {Rule}; the accepted snapshot remains active.",
+                "NotifyOptions",
+                _options.ServiceKey,
+                Section,
+                FlagKey,
+                Status?.Revision,
+                $"{listener.Method.DeclaringType?.FullName}.{listener.Method.Name}"
             );
         }
     }
 
     public bool Reconcile(
-        string? json,
-        string? deliveryError,
+        FlagEvaluation evaluation,
         bool configurationChanged,
         bool useLocal,
         DateTimeOffset? transportUpdate
@@ -135,8 +139,10 @@ internal sealed class RemoteSection<T> : IRemoteSection
         var current = Volatile.Read(ref _current)!;
         var previous = current.Status;
         var next = current;
-        var errorCode = deliveryError;
-        Exception? failure = null;
+        var json = evaluation.Json;
+        var errorCode = evaluation.ErrorCode;
+        FeatBitOptionsSource? candidateSource = null;
+        OptionsRejection? rejection = null;
         try
         {
             if (json is not null)
@@ -152,6 +158,7 @@ internal sealed class RemoteSection<T> : IRemoteSection
                     || previous.Source != source
                 )
                 {
+                    candidateSource = source;
                     next = PrepareCandidate(current, json, source, now);
                     _acceptedRemote = json;
                     _requiresRevalidation = false;
@@ -163,20 +170,15 @@ internal sealed class RemoteSection<T> : IRemoteSection
             {
                 var source = useLocal ? FeatBitOptionsSource.Local : previous.Source;
                 var document = source == FeatBitOptionsSource.Local ? null : _acceptedRemote;
+                candidateSource = source;
                 next = PrepareCandidate(current, document, source, now);
             }
         }
-        catch (Exception error) when (error is not OutOfMemoryException)
+        catch (OptionsRejection error)
         {
             _requiresRevalidation = true;
-            failure = error;
-            errorCode = error switch
-            {
-                JsonException => "InvalidJsonOrContract",
-                OptionsValidationException => "ValidationFailed",
-                InvalidOperationException => "OptionsConfigurationFailed",
-                _ => "CandidateFailed",
-            };
+            rejection = error;
+            errorCode = error.Code;
         }
 
         Publish(
@@ -196,7 +198,27 @@ internal sealed class RemoteSection<T> : IRemoteSection
         var changed = next.Status.Revision != previous.Revision;
         if (errorCode is not null)
         {
-            Warn(errorCode, now, failure);
+            if (rejection is null && evaluation.IsConfigurationError)
+            {
+                rejection = new(
+                    "EvaluateFlag",
+                    errorCode,
+                    [new(errorCode, Section, evaluation.Error)]
+                );
+            }
+
+            LogRejection(
+                errorCode,
+                now,
+                rejection,
+                candidateSource,
+                evaluation,
+                configurationChanged
+                    || (
+                        transportUpdate is not null
+                        && transportUpdate != previous.TransportUpdateUtc
+                    )
+            );
             if (previous.DegradedSinceUtc is null)
             {
                 RemoteMetrics.Fallback.Add(
@@ -218,8 +240,8 @@ internal sealed class RemoteSection<T> : IRemoteSection
                 FlagKey,
                 (now - since).TotalMilliseconds
             );
-            _lastWarningCode = null;
-            _suppressedWarnings = 0;
+            _lastRejectionCode = null;
+            _suppressedRejections = 0;
         }
         else if (!changed && _options.LogUnchanged)
         {
@@ -240,7 +262,11 @@ internal sealed class RemoteSection<T> : IRemoteSection
             }
             catch (Exception error) when (error is not OutOfMemoryException)
             {
-                Warn("CacheWrite", now, error);
+                LogRejection(
+                    "CacheWrite",
+                    now,
+                    new("WriteCache", "CacheWrite", [new("WriteCache", Section, error)])
+                );
             }
         }
 
@@ -263,9 +289,18 @@ internal sealed class RemoteSection<T> : IRemoteSection
                     return cached;
                 }
             }
+            catch (OptionsRejection error)
+            {
+                LogRejection(error.Code, now, error, FeatBitOptionsSource.DiskCache);
+            }
             catch (Exception error) when (error is not OutOfMemoryException)
             {
-                Warn("CacheRead", now, error);
+                LogRejection(
+                    "CacheRead",
+                    now,
+                    new("ReadCache", "CacheRead", [new("ReadCache", Section, error)]),
+                    FeatBitOptionsSource.DiskCache
+                );
             }
         }
 
@@ -275,38 +310,24 @@ internal sealed class RemoteSection<T> : IRemoteSection
             Publish(null, local);
             return local;
         }
-        catch (Exception error) when (error is not OutOfMemoryException)
+        catch (OptionsRejection error)
         {
-            _log.LogError(
-                new EventId(105, "InvalidStartupOptions"),
-                new SafeRemoteException(error),
-                "Cannot start with section {Section} and flag {FlagKey}; configure a valid local fallback.",
-                Section,
-                FlagKey
+            LogRejection(
+                error.Code,
+                now,
+                error,
+                FeatBitOptionsSource.Local,
+                inputChanged: true,
+                startupFailed: true
             );
             throw new OptionsValidationException(
                 Section,
                 typeof(T),
-                [
-                    $"Invalid initial options in section '{Section}'. Configure a valid local fallback for '{FlagKey}' ({error.GetType().Name}).",
-                ]
+                error.Issues.Select(issue =>
+                    $"Initial options for '{Section}' and flag '{FlagKey}' failed at '{error.Stage}': rule '{issue.Rule}', key '{issue.Key}'. Configure a valid local fallback."
+                )
             );
         }
-    }
-
-    private T CreateOptions(string? json)
-    {
-        using var overrides = _configuration.ReadOverrides();
-        var overrideSection = overrides.GetSection(Section);
-        if (json is not null)
-        {
-            return OptionsDocument.Read<T>(json, overrideSection);
-        }
-
-        using var bootstrap = _configuration.ReadLocal();
-        var local = Activator.CreateInstance<T>();
-        bootstrap.GetSection(Section).Bind(local);
-        return OptionsDocument.ApplyOverrides(local, overrideSection);
     }
 
     private Snapshot PrepareCandidate(
@@ -316,14 +337,76 @@ internal sealed class RemoteSection<T> : IRemoteSection
         DateTimeOffset now
     )
     {
-        var factory = new CandidateOptionsFactory(
-            CreateOptions(json),
-            _services.GetServices<IConfigureOptions<T>>(),
-            _services.GetServices<IPostConfigureOptions<T>>(),
-            _services.GetServices<IValidateOptions<T>>()
-        );
-        var value = factory.Create(Microsoft.Extensions.Options.Options.DefaultName);
-        var document = JsonSerializer.SerializeToNode(value, OptionsDocument.Serializer)!;
+        var stage = json is null ? "BindLocal" : "ReadJson";
+        T value;
+        JsonNode document;
+        IReadOnlyDictionary<string, string?> configuration;
+        try
+        {
+            if (json is null)
+            {
+                using var bootstrap = _configuration.ReadLocal();
+                value = Activator.CreateInstance<T>();
+                bootstrap.GetSection(Section).Bind(value);
+            }
+            else
+            {
+                value = OptionsDocument.Read<T>(json);
+            }
+
+            stage = "ApplyOverrides";
+            using var overrides = _configuration.ReadOverrides();
+            value = OptionsDocument.ApplyOverrides(value, overrides.GetSection(Section));
+
+            stage = "ConfigureOptions";
+            var factory = new CandidateOptionsFactory(
+                value,
+                _services.GetServices<IConfigureOptions<T>>(),
+                _services.GetServices<IPostConfigureOptions<T>>()
+            );
+            value = factory.Create(Microsoft.Extensions.Options.Options.DefaultName);
+
+            stage = "Validate";
+            Validate(value);
+
+            stage = "SerializeOptions";
+            document = JsonSerializer.SerializeToNode(value, OptionsDocument.Serializer)!;
+            if (current is not null && JsonNode.DeepEquals(current.Document, document))
+            {
+                return current with { Status = current.Status with { Source = source } };
+            }
+
+            stage = "FlattenOptions";
+            configuration = OptionsDocument.Flatten(Section, document);
+        }
+        catch (Exception error) when (error is not (OptionsRejection or OutOfMemoryException))
+        {
+            var code =
+                stage == "Validate" ? "ValidationFailed"
+                : error is JsonException ? "InvalidJsonOrContract"
+                : error is InvalidOperationException ? "OptionsConfigurationFailed"
+                : "CandidateFailed";
+            var jsonError = error as JsonException;
+            var key = jsonError?.Path ?? (stage == "ReadJson" ? "$" : Section);
+            var detail = jsonError?.LineNumber is { } line
+                ? $"JSON line {line}, byte {jsonError.BytePositionInLine} (zero-based)."
+                : null;
+            var rule = code;
+            if (stage == "ConfigureOptions" && error.TargetSite is { } method)
+            {
+                rule = $"{method.DeclaringType?.FullName}.{method.Name}";
+            }
+            else if (
+                stage == "BindLocal"
+                && error.TargetSite?.DeclaringType == typeof(ConfigurationBinder)
+            )
+            {
+                detail = error.Message;
+            }
+
+            throw new OptionsRejection(stage, code, [new(rule, key, error, detail)]);
+        }
+
         var status = current?.Status
             ?? new FeatBitSectionStatus(
                 Section,
@@ -336,15 +419,10 @@ internal sealed class RemoteSection<T> : IRemoteSection
                 _options.Mode == FeatBitMode.LocalOnly ? null : now,
                 null
             );
-        if (current is not null && JsonNode.DeepEquals(current.Document, document))
-        {
-            return current with { Status = status with { Source = source } };
-        }
-
         return new Snapshot(
             value,
             document,
-            OptionsDocument.Flatten(Section, document),
+            configuration,
             status with
             {
                 Source = source,
@@ -352,6 +430,48 @@ internal sealed class RemoteSection<T> : IRemoteSection
                 AcceptedUtc = now,
             }
         );
+    }
+
+    private void Validate(T value)
+    {
+        List<OptionsIssue>? issues = null;
+        foreach (var validator in _services.GetServices<IValidateOptions<T>>())
+        {
+            var (rule, key) = validator switch
+            {
+                NamedOptionsRule<T> named => (
+                    named.Rule,
+                    ConfigurationPath.Combine(Section, named.ConfigurationKey)
+                ),
+                ValidateOptions<T> predicate => (
+                    $"{predicate.Validation.Method.DeclaringType?.FullName}.{predicate.Validation.Method.Name}",
+                    Section
+                ),
+                _ => (validator.GetType().FullName ?? validator.GetType().Name, Section),
+            };
+
+            try
+            {
+                var result = validator.Validate(
+                    Microsoft.Extensions.Options.Options.DefaultName,
+                    value
+                );
+                if (result.Failed)
+                {
+                    (issues ??= []).Add(new(rule, key, Detail: result.FailureMessage));
+                }
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                (issues ??= []).Add(new(rule, key, error));
+                break;
+            }
+        }
+
+        if (issues is not null)
+        {
+            throw new OptionsRejection("Validate", "ValidationFailed", issues);
+        }
     }
 
     private void Publish(Snapshot? current, Snapshot next)
@@ -384,34 +504,62 @@ internal sealed class RemoteSection<T> : IRemoteSection
         }
     }
 
-    private void Warn(string code, DateTimeOffset now, Exception? error = null)
+    private void LogRejection(
+        string code,
+        DateTimeOffset now,
+        OptionsRejection? rejection,
+        FeatBitOptionsSource? candidateSource = null,
+        FlagEvaluation evaluation = default,
+        bool inputChanged = false,
+        bool startupFailed = false
+    )
     {
-        if (code == _lastWarningCode && now - _lastWarning < _options.WarningInterval)
+        if (
+            !inputChanged
+            && code == _lastRejectionCode
+            && now - _lastRejection < _options.WarningInterval
+        )
         {
-            _suppressedWarnings++;
+            _suppressedRejections++;
             return;
         }
 
         var status = Status;
         RemoteMetrics.Rejected.Add(1, new KeyValuePair<string, object?>("section", Section));
-        _log.LogWarning(
-            new EventId(102, "OptionsRejected"),
-            error is null ? null : new SafeRemoteException(error),
-            "{Mode} options for {ServiceKey} {Section} {FlagKey} encountered {ErrorCode}; retained {Source} revision {Revision} from {LastAcceptedUtc}. Retry on the next signal or in {RetryIn}; suppressed {Suppressed}.",
-            _options.Mode,
-            _options.ServiceKey,
-            Section,
-            FlagKey,
-            code,
-            status?.Source,
-            status?.Revision,
-            status?.AcceptedUtc,
-            _options.RefreshInterval,
-            _suppressedWarnings
-        );
-        _lastWarningCode = code;
-        _lastWarning = now;
-        _suppressedWarnings = 0;
+        foreach (var issue in rejection?.Issues ?? [new(code, Section)])
+        {
+            _log.Log(
+                rejection is null ? LogLevel.Warning : LogLevel.Error,
+                startupFailed
+                    ? new EventId(105, "InvalidStartupOptions")
+                    : new EventId(102, "OptionsRejected"),
+                issue.Error is { } error ? new SafeRemoteException(error) : null,
+                "{Mode} options for {ServiceKey} {Section} flag {FlagKey}: {Stage} rejected {ConfigurationKey} by {Rule} ({ErrorCode}). Details: {FailureDetail}. Candidate source {CandidateSource}, FeatBit evaluation {EvaluationKind}, variation {VariationId}. Active source {Source}, revision {Revision}, accepted at {LastAcceptedUtc}. Refresh interval {RetryIn}; suppressed {Suppressed}.",
+                _options.Mode,
+                _options.ServiceKey,
+                Section,
+                FlagKey,
+                rejection?.Stage ?? "EvaluateFlag",
+                issue.Key,
+                issue.Rule,
+                code,
+                issue.Detail,
+                candidateSource,
+                evaluation.Kind,
+                evaluation.VariationId,
+                status?.Source,
+                status?.Revision,
+                status?.AcceptedUtc,
+                !startupFailed && _options.Mode == FeatBitMode.Online
+                    ? _options.RefreshInterval
+                    : (TimeSpan?)null,
+                _suppressedRejections
+            );
+        }
+
+        _lastRejectionCode = code;
+        _lastRejection = now;
+        _suppressedRejections = 0;
     }
 
     private sealed record Snapshot(
@@ -424,9 +572,8 @@ internal sealed class RemoteSection<T> : IRemoteSection
     private sealed class CandidateOptionsFactory(
         T candidate,
         IEnumerable<IConfigureOptions<T>> configure,
-        IEnumerable<IPostConfigureOptions<T>> postConfigure,
-        IEnumerable<IValidateOptions<T>> validate
-    ) : OptionsFactory<T>(configure, postConfigure, validate)
+        IEnumerable<IPostConfigureOptions<T>> postConfigure
+    ) : OptionsFactory<T>(configure, postConfigure)
     {
         protected override T CreateInstance(string name) => candidate;
     }

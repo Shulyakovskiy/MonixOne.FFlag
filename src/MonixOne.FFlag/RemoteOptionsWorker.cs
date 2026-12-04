@@ -7,6 +7,23 @@ using Microsoft.Extensions.Logging;
 
 namespace MonixOne.FFlag;
 
+internal readonly record struct FlagEvaluation(
+    string? Json,
+    string? ErrorCode,
+    ReasonKind? Kind = null,
+    string? VariationId = null,
+    Exception? Error = null
+)
+{
+    public bool IsConfigurationError =>
+        ErrorCode
+            is "FlagNotFound"
+                or "WrongType"
+                or "Error"
+                or "MissingDocument"
+                or "EvaluationFailed";
+}
+
 internal sealed class RemoteOptionsWorker(
     IServiceProvider services,
     FeatBitRemoteConfigurationBuilder registration,
@@ -262,11 +279,12 @@ internal sealed class RemoteOptionsWorker(
         foreach (var section in _sections)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            string? json = null;
-            var failure =
+            var evaluation = new FlagEvaluation(
+                null,
                 localOnly ? null
-                : stale ? "Stale"
-                : client?.Status.ToString() ?? "ClientUnavailable";
+                    : stale ? "Stale"
+                    : client?.Status.ToString() ?? "ClientUnavailable"
+            );
             if (ready)
             {
                 try
@@ -276,37 +294,32 @@ internal sealed class RemoteOptionsWorker(
                         launch.Context,
                         string.Empty
                     );
-                    (string? Value, string? Error) evaluation = detail.Kind switch
+                    evaluation = detail.Kind switch
                     {
                         ReasonKind.Off
                         or ReasonKind.Fallthrough
                         or ReasonKind.TargetMatch
-                        or ReasonKind.RuleMatch => (detail.Value, null),
-                        ReasonKind.Error when detail.Reason == "flag not found" => (
-                            null,
-                            "FlagNotFound"
+                        or ReasonKind.RuleMatch => new(
+                            detail.Value,
+                            detail.Value is null ? "MissingDocument" : null,
+                            detail.Kind,
+                            detail.ValueId
                         ),
-                        _ => (null, detail.Kind.ToString()),
+                        ReasonKind.Error when detail.Reason == "flag not found" => new(
+                            null,
+                            "FlagNotFound",
+                            detail.Kind
+                        ),
+                        _ => new(null, detail.Kind.ToString(), detail.Kind),
                     };
-                    (json, failure) = evaluation;
-                    if (json is null && failure is null)
-                    {
-                        failure = "MissingDocument";
-                    }
                 }
                 catch (Exception error) when (error is not OutOfMemoryException)
                 {
-                    failure = "EvaluationFailed";
-                    _log.LogDebug(
-                        new EventId(111, "EvaluationFailed"),
-                        new SafeRemoteException(error),
-                        "FeatBit could not evaluate {FlagKey}.",
-                        section.FlagKey
-                    );
+                    evaluation = new(null, "EvaluationFailed", Error: error);
                 }
             }
 
-            if (section.Reconcile(json, failure, configurationChanged, useLocal, transport))
+            if (section.Reconcile(evaluation, configurationChanged, useLocal, transport))
             {
                 changed.Add(section);
             }
@@ -320,11 +333,19 @@ internal sealed class RemoteOptionsWorker(
             }
             catch (Exception error) when (error is not OutOfMemoryException)
             {
-                _log.LogWarning(
-                    new EventId(112, "ReloadSubscriberFailed"),
-                    new SafeRemoteException(error),
-                    "Configuration reload subscriber failed; accepted options remain active."
-                );
+                foreach (var section in changed)
+                {
+                    _log.LogError(
+                        new EventId(112, "ReloadSubscriberFailed"),
+                        new SafeRemoteException(error),
+                        "{Stage} failed while notifying subscribers after updating {ServiceKey} {Section} {FlagKey} to revision {Revision}. Accepted options remain active.",
+                        "NotifyConfiguration",
+                        _options.ServiceKey,
+                        section.Section,
+                        section.FlagKey,
+                        section.Status?.Revision
+                    );
+                }
             }
 
             foreach (var section in changed)
