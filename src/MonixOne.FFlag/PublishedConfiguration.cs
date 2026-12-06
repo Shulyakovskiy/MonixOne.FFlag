@@ -11,8 +11,8 @@ internal sealed class PublishedConfiguration(
     IReadOnlyList<IConfiguration> additionalOverrides
 ) : ConfigurationProvider, IConfigurationSource
 {
-    private ImmutableDictionary<string, IReadOnlyDictionary<string, string?>> _sections =
-        ImmutableDictionary.Create<string, IReadOnlyDictionary<string, string?>>(
+    private ImmutableDictionary<string, IReadOnlyDictionary<string, PublishedValue>> _sections =
+        ImmutableDictionary.Create<string, IReadOnlyDictionary<string, PublishedValue>>(
             StringComparer.OrdinalIgnoreCase
         );
     private int _publishingThread;
@@ -69,7 +69,7 @@ internal sealed class PublishedConfiguration(
 
     public bool IsLastProvider() => ((IConfigurationRoot)host).Providers.LastOrDefault() == this;
 
-    public void Publish(string sectionName, IReadOnlyDictionary<string, string?> values) =>
+    public void Publish(string sectionName, IReadOnlyDictionary<string, PublishedValue> values) =>
         ImmutableInterlocked.AddOrUpdate(ref _sections, sectionName, values, (_, _) => values);
 
     public void Notify()
@@ -91,8 +91,14 @@ internal sealed class PublishedConfiguration(
         {
             if (IsWithin(key, section))
             {
-                values.TryGetValue(key, out value);
-                return true; // Mask missing descendants from all lower-priority providers.
+                if (values.TryGetValue(key, out var published))
+                {
+                    value = published.Value;
+                    return true;
+                }
+
+                value = null;
+                return ReplacesChildren(values, key);
             }
         }
 
@@ -109,7 +115,12 @@ internal sealed class PublishedConfiguration(
     {
         var prefix = parentPath is null ? "" : parentPath + ConfigurationPath.KeyDelimiter;
         var sections = Volatile.Read(ref _sections);
-        if (parentPath is not null && sections.Keys.Any(section => IsWithin(parentPath, section)))
+        if (
+            parentPath is not null
+            && sections.Any(section =>
+                IsWithin(parentPath, section.Key) && ReplacesChildren(section.Value, parentPath)
+            )
+        )
         {
             earlierKeys = [];
         }
@@ -125,6 +136,28 @@ internal sealed class PublishedConfiguration(
                     .Select(key => key[prefix.Length..].Split(ConfigurationPath.KeyDelimiter, 2)[0])
             )
             .OrderBy(static key => key, ConfigurationKeyComparer.Instance);
+    }
+
+    private static bool ReplacesChildren(
+        IReadOnlyDictionary<string, PublishedValue> values,
+        string path
+    )
+    {
+        while (true)
+        {
+            if (values.TryGetValue(path, out var published) && published.ReplaceChildren)
+            {
+                return true;
+            }
+
+            var separator = path.LastIndexOf(':');
+            if (separator < 0)
+            {
+                return false;
+            }
+
+            path = path[..separator];
+        }
     }
 
     private static bool IsWithin(string key, string section) =>
@@ -146,3 +179,5 @@ internal sealed class PublishedConfiguration(
         ) => provider.GetChildKeys(earlierKeys, parentPath);
     }
 }
+
+internal readonly record struct PublishedValue(string? Value, bool ReplaceChildren);

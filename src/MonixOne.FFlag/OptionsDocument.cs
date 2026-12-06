@@ -48,10 +48,13 @@ internal static class OptionsDocument
         return effective.Deserialize<T>(Serializer)!;
     }
 
-    public static IReadOnlyDictionary<string, string?> Flatten(string section, JsonNode node)
+    public static IReadOnlyDictionary<string, PublishedValue> Flatten<T>(
+        string section,
+        JsonNode node
+    )
     {
-        var values = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-        Flatten(node, section, values);
+        var values = new Dictionary<string, PublishedValue>(StringComparer.OrdinalIgnoreCase);
+        Flatten(node, section, values, Serializer.GetTypeInfo(typeof(T)), isSection: true);
         return values;
     }
 
@@ -208,18 +211,28 @@ internal static class OptionsDocument
         }
     }
 
-    private static void Flatten(JsonNode? node, string key, Dictionary<string, string?> values)
+    private static void Flatten(
+        JsonNode? node,
+        string key,
+        Dictionary<string, PublishedValue> values,
+        JsonTypeInfo? metadata = null,
+        bool isSection = false
+    )
     {
         if (node is JsonValue scalar)
         {
             values.Add(
                 key,
-                scalar.TryGetValue<string>(out var text) ? text : scalar.ToJsonString()
+                new(scalar.TryGetValue<string>(out var text) ? text : scalar.ToJsonString(), true)
             );
             return;
         }
 
-        values.Add(key, null);
+        // A typed object contributes its own properties. Collections and opaque values replace
+        // the branch, including children that disappeared from the new snapshot.
+        var properties = metadata?.Kind == JsonTypeInfoKind.Object ? metadata.Properties : null;
+        var mergeChildren = node is JsonObject && (isSection || properties is not null);
+        values.Add(key, new(null, ReplaceChildren: !mergeChildren));
         if (node is JsonObject obj)
         {
             foreach (var (name, value) in obj)
@@ -229,7 +242,15 @@ internal static class OptionsDocument
                     throw new JsonException("Invalid configuration path segment.");
                 }
 
-                Flatten(value, ConfigurationPath.Combine(key, name), values);
+                var property = properties?.FirstOrDefault(property => property.Name == name);
+                var childMetadata =
+                    value is JsonObject && property is { CustomConverter: null }
+                        ? Serializer.GetTypeInfo(
+                            Nullable.GetUnderlyingType(property.PropertyType)
+                                ?? property.PropertyType
+                        )
+                        : null;
+                Flatten(value, ConfigurationPath.Combine(key, name), values, childMetadata);
             }
         }
         else if (node is JsonArray array)
