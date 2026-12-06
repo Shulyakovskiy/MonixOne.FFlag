@@ -340,7 +340,7 @@ internal sealed class RemoteSection<T> : IRemoteSection
         var stage = json is null ? "BindLocal" : "ReadJson";
         T value;
         JsonNode document;
-        IReadOnlyDictionary<string, string?> configuration;
+        IReadOnlyDictionary<string, PublishedValue> configuration;
         try
         {
             if (json is null)
@@ -377,7 +377,7 @@ internal sealed class RemoteSection<T> : IRemoteSection
             }
 
             stage = "FlattenOptions";
-            configuration = OptionsDocument.Flatten(Section, document);
+            configuration = OptionsDocument.Flatten<T>(Section, document);
         }
         catch (Exception error) when (error is not (OptionsRejection or OutOfMemoryException))
         {
@@ -565,7 +565,7 @@ internal sealed class RemoteSection<T> : IRemoteSection
     private sealed record Snapshot(
         T Value,
         JsonNode Document,
-        IReadOnlyDictionary<string, string?> Configuration,
+        IReadOnlyDictionary<string, PublishedValue> Configuration,
         FeatBitSectionStatus Status
     );
 

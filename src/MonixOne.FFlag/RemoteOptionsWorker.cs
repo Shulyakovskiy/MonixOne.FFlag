@@ -69,12 +69,14 @@ internal sealed class RemoteOptionsWorker(
         }
 
         var stopping = _stop.Token;
-        _run = Task.Run(() => RunAsync(stopping), CancellationToken.None);
         if (_options.Mode == FeatBitMode.LocalOnly)
         {
+            // Install reload subscriptions before the host reports that it has started.
+            _run = RunAsync(stopping);
             return;
         }
 
+        _run = Task.Run(() => RunAsync(stopping), CancellationToken.None);
         try
         {
             await _initialReconciliation.Task.WaitAsync(

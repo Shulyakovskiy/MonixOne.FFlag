@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading.Channels;
 using FeatBit.Sdk.Server;
 using FeatBit.Sdk.Server.Evaluation;
@@ -225,6 +226,87 @@ public sealed class RemoteOptionsTests
         }
         await app.StopAsync();
         Assert.Equal(FbClientStatus.Closed, native.Status);
+    }
+
+    [Fact]
+    public async Task RemoteOptionsOnlyReplaceModeledConfigurationKeys()
+    {
+        var hostConfiguration = new ConfigurationManager();
+        hostConfiguration.AddInMemoryCollection(
+            new Dictionary<string, string?>
+            {
+                ["Search:MaxResults"] = "20",
+                ["Search:Filter:limit"] = "5",
+                ["Search:Filter:HostOnly"] = "local-filter",
+                ["Search:Tags:Stale"] = "local-tag",
+                ["Search:Provider"] = "local-provider",
+                ["Search:Region"] = "local-region",
+                ["Search:Host"] = "local-host",
+                ["Search:Port"] = "80",
+                ["Search:Path"] = "/search",
+                ["Search:Scheme"] = "https",
+                ["Search:RetryCount"] = "2",
+            }
+        );
+        var builder = Host.CreateApplicationBuilder();
+        builder.Configuration.AddConfiguration(hostConfiguration);
+        builder.Configuration["FFlagConfiguration:ServiceKey"] = "search-service";
+        builder.Configuration["FFlagConfiguration:Mode"] = "Offline";
+        builder
+            .AddFeatBitRemoteConfiguration()
+            .ConfigureSdk(options =>
+                options
+                    .DisableEvents(true)
+                    .UseJsonBootstrapProvider(
+                        Envelope(
+                            """{"maxResults":50,"filter":{"limit":8,"hostOnly":"remote"},"tags":{},"provider":"remote"}"""
+                        )
+                    )
+            )
+            .AddOptions<SearchFlagOptions>("Search", "search");
+
+        var host = builder.Build();
+        await using var lifetime = (IAsyncDisposable)host;
+        await host.StartAsync();
+        var configuration = host.Services.GetRequiredService<IConfiguration>();
+        var options = host.Services.GetRequiredService<IOptions<SearchFlagOptions>>().Value;
+        Assert.Equal(50, options.MaxResults);
+        Assert.Equal(8, options.Filter.Limit);
+        Assert.Empty(options.Tags);
+        Assert.Equal("50", configuration["Search:MaxResults"]);
+        Assert.Equal("8", configuration["Search:Filter:LIMIT"]);
+        Assert.Equal("local-filter", configuration["Search:Filter:HostOnly"]);
+        Assert.Equal(
+            ["HostOnly", "limit"],
+            configuration.GetSection("Search:Filter").GetChildren().Select(child => child.Key)
+        );
+        Assert.Null(configuration["Search:Tags:Stale"]);
+        Assert.Empty(configuration.GetSection("Search:Tags").GetChildren());
+        Assert.Equal("local-provider", configuration["Search:Provider"]);
+        Assert.Equal(
+            [
+                "Filter",
+                "Host",
+                "MaxResults",
+                "Path",
+                "Port",
+                "Provider",
+                "Region",
+                "RetryCount",
+                "Scheme",
+                "Tags",
+            ],
+            configuration.GetSection("Search").GetChildren().Select(child => child.Key)
+        );
+
+        hostConfiguration["Search:Provider"] = "reloaded-provider";
+        hostConfiguration["Search:Filter:HostOnly"] = "reloaded-filter";
+        hostConfiguration["Search:MaxResults"] = "30";
+        ((IConfigurationRoot)hostConfiguration).Reload();
+        Assert.Equal("reloaded-provider", configuration["Search:Provider"]);
+        Assert.Equal("reloaded-filter", configuration["Search:Filter:HostOnly"]);
+        Assert.Equal("50", configuration["Search:MaxResults"]);
+        await host.StopAsync();
     }
 
     [Fact]
@@ -646,6 +728,19 @@ public sealed class RemoteOptionsTests
         public required int TimeoutMs { get; init; }
         public int[] Values { get; init; } = [];
         public string? Note { get; init; }
+    }
+
+    public sealed class SearchFlagOptions
+    {
+        public int MaxResults { get; init; }
+        public SearchFilter Filter { get; init; } = new();
+        public Dictionary<string, string> Tags { get; init; } = [];
+    }
+
+    public sealed class SearchFilter
+    {
+        [JsonPropertyName("limit")]
+        public int Limit { get; init; }
     }
 
     public sealed class OtherOptions
