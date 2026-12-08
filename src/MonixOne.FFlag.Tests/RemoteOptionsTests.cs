@@ -309,6 +309,263 @@ public sealed class RemoteOptionsTests
         await host.StopAsync();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OnlineWaitsForEveryFlagBeforeStartingConsumers(bool validateOnStart)
+    {
+        await using var upstream = await StreamServer.StartAsync();
+        var builder = OnlineHost(upstream);
+        builder.Configuration.AddInMemoryCollection(
+            new Dictionary<string, string?>
+            {
+                ["Search:MaxResults"] = "-1",
+                ["ProcessingClient:ApiToken"] = "infisical-token",
+            }
+        );
+        builder.Services.Configure<HostOptions>(options =>
+            options.ServicesStartConcurrently = true
+        );
+        var started = new TaskCompletionSource<Uri?>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        builder.Services.AddHostedService(services => new ProcessingConsumer(
+            services.GetRequiredService<IHttpClientFactory>(),
+            started
+        ));
+        builder.Services.AddHttpClient("processing", (services, client) =>
+            client.BaseAddress = services
+                .GetRequiredService<IOptions<ProcessingOptions>>()
+                .Value.BaseAddress
+        );
+        var remote = builder
+            .AddFeatBitRemoteConfiguration()
+            .ConfigureSdk(sdk => sdk.DisableEvents(true));
+        var calls = 0;
+        remote.UseClientFactory(
+            (_, options, _) =>
+            {
+                Interlocked.Increment(ref calls);
+                return ValueTask.FromResult<IFbClient>(new FbClient(options));
+            },
+            ownsClient: true
+        );
+        Register(builder, validateOnStart: validateOnStart);
+        var processing = remote
+            .AddOptions<ProcessingOptions>("ProcessingClient", "processing-client")
+            .ValidateRule("AbsoluteHttpAddress", nameof(ProcessingOptions.BaseAddress), options =>
+                options.BaseAddress is { IsAbsoluteUri: true, Scheme: "https" or "http" }
+            );
+        if (validateOnStart)
+        {
+            processing.ValidateOnStart();
+        }
+
+        var host = builder.Build();
+        await using var lifetime = (IAsyncDisposable)host;
+        var status = host.Services.GetRequiredService<FeatBitRemoteStatus>();
+        Assert.Null(builder.Configuration["ProcessingClient:BaseAddress"]);
+        var start = validateOnStart ? host.InitializeFeatBitAsync() : host.StartAsync();
+        await upstream.Send(Envelope("""{"maxResults":50,"timeoutMs":1500}"""));
+        await Eventually(() => status.GetSections().Any(section => section.Section == "Search"));
+        Assert.False(start.IsCompleted);
+        Assert.False(started.Task.IsCompleted);
+
+        await upstream.Send(
+            Envelope(
+                """{"maxResults":50,"timeoutMs":1500}""",
+                processingAddress: "https://processing.example.test/"
+            )
+        );
+        await start;
+        if (validateOnStart)
+        {
+            await host.StartAsync();
+        }
+
+        Assert.Equal(1, calls);
+        Assert.Equal(
+            50,
+            host.Services.GetRequiredService<IOptions<SearchOptions>>().Value.MaxResults
+        );
+        Assert.Equal(new Uri("https://processing.example.test/"), await started.Task);
+        Assert.Equal("infisical-token", builder.Configuration["ProcessingClient:ApiToken"]);
+        Assert.All(status.GetSections(), section =>
+            Assert.Equal(FeatBitOptionsSource.FeatBit, section.Source)
+        );
+        await host.StopAsync();
+    }
+
+    [Theory]
+    [InlineData("outside-prod", "FlagNotFound", "EvaluateFlag")]
+    [InlineData("search", "ValidationFailed", "SearchTimeoutBudget")]
+    public async Task OnlineFailsWithActualFlagRejectionEvenWhenLocalSettingsAreValid(
+        string sentFlag,
+        string expectedCode,
+        string expectedDetail
+    )
+    {
+        await using var upstream = await StreamServer.StartAsync();
+        var builder = OnlineHost(upstream, "00:00:01.5");
+        var logs = new ConfigurationErrors();
+        builder.Logging.AddProvider(logs);
+        builder.AddFeatBitRemoteConfiguration().ConfigureSdk(sdk => sdk.DisableEvents(true));
+        Register(builder, validateOnStart: false);
+        builder
+            .Services.AddOptions<SearchOptions>()
+            .Validate(_ => false, "private-validation-payload");
+        var host = builder.Build();
+        await using var lifetime = (IAsyncDisposable)host;
+        await upstream.Send(Envelope("""{"maxResults":150,"timeoutMs":1000}""", flagKey: sentFlag));
+
+        var failure = await Assert.ThrowsAsync<OptionsValidationException>(() => host.StartAsync());
+
+        Assert.Contains("'Search' (flag 'search')", failure.Message);
+        Assert.Contains(expectedCode, failure.Message);
+        Assert.Contains(expectedDetail, failure.Message);
+        Assert.DoesNotContain("private-validation-payload", failure.Message);
+        Assert.Contains(logs.Entries, entry =>
+            entry.EventId.Name == "InvalidStartupOptions"
+            && Equals(expectedCode, entry.Fields["ErrorCode"])
+        );
+        Assert.DoesNotContain(logs.Entries, entry =>
+            entry.Fields.Values.Any(value => value?.ToString() == "private-validation-payload")
+        );
+        Assert.Empty(host.Services.GetRequiredService<FeatBitRemoteStatus>().GetSections());
+    }
+
+    [Fact]
+    public async Task OnlineStartupTimeoutUsesOneBudgetAndCancelsClientCreation()
+    {
+        await using var upstream = await StreamServer.StartAsync();
+        var builder = OnlineHost(upstream, "00:00:00.250");
+        var cancelled = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        builder
+            .AddFeatBitRemoteConfiguration()
+            .UseClientFactory(
+                async (_, _, cancellation) =>
+                {
+                    try
+                    {
+                        await Task.Delay(Timeout.InfiniteTimeSpan, cancellation);
+                        throw new InvalidOperationException("The fixture waits for cancellation.");
+                    }
+                    finally
+                    {
+                        cancelled.TrySetResult();
+                    }
+                }
+            );
+        Register(builder, validateOnStart: false);
+        builder.AddFeatBitOptions<OtherOptions>("Other", "other");
+        var host = builder.Build();
+        await using var lifetime = (IAsyncDisposable)host;
+
+        var failure = await Assert.ThrowsAsync<OptionsValidationException>(() => host.StartAsync());
+
+        Assert.Collection(
+            failure.Failures,
+            error =>
+                Assert.Contains(
+                    "'Search' (flag 'search') failed at 'Synchronize' (StartupTimeout)",
+                    error
+                ),
+            error =>
+                Assert.Contains(
+                    "'Other' (flag 'other') failed at 'Synchronize' (StartupTimeout)",
+                    error
+                )
+        );
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task OnlineFallbackPreservesAlreadyAcceptedRemoteSectionsAndRecoversMissingFlag()
+    {
+        await using var upstream = await StreamServer.StartAsync();
+        var builder = OnlineHost(upstream, "00:00:01.5");
+        builder.Configuration["FFlagConfiguration:StartupFallback"] = "CacheThenLocal";
+        builder.AddFeatBitRemoteConfiguration().ConfigureSdk(sdk => sdk.DisableEvents(true));
+        Register(builder, validateOnStart: false);
+        builder.AddFeatBitOptions<OtherOptions>("Other", "other");
+        var host = builder.Build();
+        await using var lifetime = (IAsyncDisposable)host;
+        var status = host.Services.GetRequiredService<FeatBitRemoteStatus>();
+        await upstream.Send(
+            Envelope(
+                """{"maxResults":50,"timeoutMs":1500}""",
+                processingAddress: "https://processing.example.test/"
+            )
+        );
+
+        await host.StartAsync();
+
+        var sections = status.GetSections();
+        Assert.Equal(
+            FeatBitOptionsSource.FeatBit,
+            sections.Single(section => section.Section == "Search").Source
+        );
+        var fallback = sections.Single(section => section.Section == "Other");
+        Assert.Equal(FeatBitOptionsSource.Local, fallback.Source);
+        Assert.Equal("FlagNotFound", fallback.ErrorCode);
+        Assert.Equal(
+            HealthStatus.Degraded,
+            (
+                await new FeatBitRemoteReadiness(status).CheckHealthAsync(new HealthCheckContext())
+            ).Status
+        );
+        await upstream.Send(Envelope("""{"maxResults":50,"timeoutMs":1500}"""));
+        await Eventually(() =>
+            status.GetSections().All(section => section.Source == FeatBitOptionsSource.FeatBit)
+        );
+        Assert.True(host.Services.GetRequiredService<IOptions<OtherOptions>>().Value.Enabled);
+        await host.StopAsync();
+    }
+
+    [Fact]
+    public async Task OnlineRejectsInvalidLocalFallback()
+    {
+        await using var upstream = await StreamServer.StartAsync();
+        var builder = OnlineHost(upstream, "00:00:00");
+        builder.Configuration["FFlagConfiguration:StartupFallback"] = "CacheThenLocal";
+        builder.Configuration.AddInMemoryCollection(
+            new Dictionary<string, string?> { ["Search:MaxResults"] = "-1" }
+        );
+        builder.AddFeatBitRemoteConfiguration().ConfigureSdk(sdk => sdk.DisableEvents(true));
+        Register(builder, validateOnStart: false);
+        var host = builder.Build();
+        await using var lifetime = (IAsyncDisposable)host;
+
+        var failure = await Assert.ThrowsAsync<OptionsValidationException>(() => host.StartAsync());
+
+        Assert.Contains("StartupTimeout", failure.Message);
+        Assert.Contains("failed at 'Validate'", failure.Message);
+        Assert.Empty(host.Services.GetRequiredService<FeatBitRemoteStatus>().GetSections());
+    }
+
+    [Fact]
+    public async Task DisposeAfterExplicitInitializationClosesTheClientBeforeHostStart()
+    {
+        await using var upstream = await StreamServer.StartAsync();
+        var builder = OnlineHost(upstream);
+        builder.AddFeatBitRemoteConfiguration().ConfigureSdk(sdk => sdk.DisableEvents(true));
+        Register(builder);
+        var host = builder.Build();
+        FbClient client;
+        await using ((IAsyncDisposable)host)
+        {
+            await upstream.Send(Envelope("""{"maxResults":50,"timeoutMs":1500}"""));
+            await host.InitializeFeatBitAsync();
+            client = Assert.IsType<FbClient>(
+                host.Services.GetRequiredService<FeatBitRemoteStatus>().Client
+            );
+        }
+
+        Assert.Equal(FbClientStatus.Closed, client.Status);
+    }
+
     [Fact]
     public async Task RealSdkStreamPublishesAtomicSnapshotsAndRetainsLastGoodOnInvalidData()
     {
@@ -320,6 +577,7 @@ public sealed class RemoteOptionsTests
         builder.Configuration["FFlagConfiguration:StreamingUri"] = upstream.StreamingUri;
         builder.Configuration["FFlagConfiguration:EventUri"] = upstream.EventUri;
         builder.Configuration["FFlagConfiguration:StartupWait"] = "00:00:00";
+        builder.Configuration["FFlagConfiguration:StartupFallback"] = "CacheThenLocal";
         builder.Configuration.AddInMemoryCollection(
             new Dictionary<string, string?>
             {
@@ -344,6 +602,7 @@ public sealed class RemoteOptionsTests
 
         var host = builder.Build();
         await using var hostLifetime = (IAsyncDisposable)host;
+        await host.InitializeFeatBitAsync();
         await host.StartAsync();
         var options = host.Services.GetRequiredService<IOptionsMonitor<SearchOptions>>();
         var status = host.Services.GetRequiredService<FeatBitRemoteStatus>();
@@ -404,7 +663,7 @@ public sealed class RemoteOptionsTests
                 ("{bad", "ReadJson", "$", ""),
                 ("""{"timeoutMs":1500}""", "ReadJson", "$", ""),
                 ("""{"maxResults":"55","timeoutMs":1500}""", "ReadJson", "$.maxResults", ""),
-                ("""{"maxResults":-1,"timeoutMs":1500}""", "Validate", "Search", "MaxResults"),
+                ("""{"maxResults":-1,"timeoutMs":1500}""", "Validate", "Search", ""),
                 (
                     """{"maxResults":200,"timeoutMs":1500}""",
                     "Validate",
@@ -552,6 +811,7 @@ public sealed class RemoteOptionsTests
             var host = builder.Build();
             await using ((IAsyncDisposable)host)
             {
+                await host.InitializeFeatBitAsync();
                 await host.StartAsync();
                 await upstream.Send(Envelope("""{"maxResults":50,"timeoutMs":1500}"""));
                 var status = host.Services.GetRequiredService<FeatBitRemoteStatus>();
@@ -569,6 +829,8 @@ public sealed class RemoteOptionsTests
             var restored = CacheHost(directory.FullName, upstream).Build();
             await using ((IAsyncDisposable)restored)
             {
+                await restored.InitializeFeatBitAsync();
+                await restored.StartAsync();
                 var value = restored.Services.GetRequiredService<IOptions<SearchOptions>>().Value;
                 Assert.Equal(50, value.MaxResults);
                 Assert.Equal(
@@ -581,6 +843,7 @@ public sealed class RemoteOptionsTests
                         )
                         .Source
                 );
+                await restored.StopAsync();
             }
 
             var different = CacheHost(directory.FullName, upstream);
@@ -588,21 +851,27 @@ public sealed class RemoteOptionsTests
             var otherEnvironment = different.Build();
             await using ((IAsyncDisposable)otherEnvironment)
             {
+                await otherEnvironment.InitializeFeatBitAsync();
+                await otherEnvironment.StartAsync();
                 Assert.Equal(
                     20,
                     otherEnvironment
                         .Services.GetRequiredService<IOptions<SearchOptions>>()
                         .Value.MaxResults
                 );
+                await otherEnvironment.StopAsync();
             }
 
             File.WriteAllText(file, "{}");
             var broken = CacheHost(directory.FullName, upstream).Build();
             await using var brokenLifetime = (IAsyncDisposable)broken;
+            await broken.InitializeFeatBitAsync();
+            await broken.StartAsync();
             Assert.Equal(
                 20,
                 broken.Services.GetRequiredService<IOptions<SearchOptions>>().Value.MaxResults
             );
+            await broken.StopAsync();
         }
         finally
         {
@@ -612,15 +881,25 @@ public sealed class RemoteOptionsTests
 
     private static HostApplicationBuilder CacheHost(string directory, StreamServer upstream)
     {
-        var builder = CreateHost();
-        builder.Configuration["FFlagConfiguration:EnvSecret"] = "fixture-secret";
-        builder.Configuration["FFlagConfiguration:StreamingUri"] = upstream.StreamingUri;
-        builder.Configuration["FFlagConfiguration:EventUri"] = upstream.EventUri;
-        builder.Configuration["FFlagConfiguration:StartupWait"] = "00:00:00";
+        var builder = OnlineHost(upstream, "00:00:00");
+        builder.Configuration["FFlagConfiguration:StartupFallback"] = "CacheThenLocal";
         builder.Configuration["FFlagConfiguration:CacheDirectory"] = directory;
         builder.Configuration["FFlagConfiguration:CacheEnvironmentKey"] = "loopback-test";
         builder.AddFeatBitRemoteConfiguration().ConfigureSdk(sdk => sdk.DisableEvents(true));
         Register(builder);
+        return builder;
+    }
+
+    private static HostApplicationBuilder OnlineHost(
+        StreamServer upstream,
+        string startupWait = "00:00:10"
+    )
+    {
+        var builder = CreateHost();
+        builder.Configuration["FFlagConfiguration:EnvSecret"] = "fixture-secret";
+        builder.Configuration["FFlagConfiguration:StreamingUri"] = upstream.StreamingUri;
+        builder.Configuration["FFlagConfiguration:EventUri"] = upstream.EventUri;
+        builder.Configuration["FFlagConfiguration:StartupWait"] = startupWait;
         return builder;
     }
 
@@ -639,8 +918,13 @@ public sealed class RemoteOptionsTests
         return builder;
     }
 
-    private static void Register(IHostApplicationBuilder builder, string flagKey = "search") =>
-        builder
+    private static void Register(
+        IHostApplicationBuilder builder,
+        string flagKey = "search",
+        bool validateOnStart = true
+    )
+    {
+        var options = builder
             .AddFeatBitOptions<SearchOptions>("Search", flagKey)
             .ValidateDataAnnotations()
             .ValidateRule("SearchTimeoutBudget", nameof(SearchOptions.MaxResults), options =>
@@ -650,8 +934,12 @@ public sealed class RemoteOptionsTests
                 options.MaxResults == 77
                     ? throw new InvalidOperationException("private-payload")
                     : true
-            )
-            .ValidateOnStart();
+            );
+        if (validateOnStart)
+        {
+            options.ValidateOnStart();
+        }
+    }
 
     private static async Task Eventually(Func<bool> ready)
     {
@@ -662,7 +950,12 @@ public sealed class RemoteOptionsTests
         }
     }
 
-    private static string Envelope(string json, bool enabled = true, string flagKey = "search") =>
+    private static string Envelope(
+        string json,
+        bool enabled = true,
+        string flagKey = "search",
+        string? processingAddress = null
+    ) =>
         JsonSerializer.Serialize(
             new
             {
@@ -698,11 +991,19 @@ public sealed class RemoteOptionsTests
                         },
                         new
                         {
-                            key = "other",
+                            key = processingAddress is null ? "other" : "processing-client",
                             variationType = "json",
                             variations = new[]
                             {
-                                new { id = "on", value = """{"enabled":true}""" },
+                                new
+                                {
+                                    id = "on",
+                                    value = processingAddress is null
+                                        ? """{"enabled":true}"""
+                                        : JsonSerializer.Serialize(
+                                            new { baseAddress = processingAddress }
+                                        ),
+                                },
                             },
                             targetUsers = Array.Empty<object>(),
                             rules = Array.Empty<object>(),
@@ -747,6 +1048,26 @@ public sealed class RemoteOptionsTests
     {
         public bool Enabled { get; init; }
         public List<string> Stages { get; init; } = [];
+    }
+
+    public sealed class ProcessingOptions
+    {
+        public required Uri BaseAddress { get; init; }
+    }
+
+    private sealed class ProcessingConsumer(
+        IHttpClientFactory clients,
+        TaskCompletionSource<Uri?> started
+    ) : IHostedService
+    {
+        public Task StartAsync(CancellationToken cancellationToken)
+        {
+            using var client = clients.CreateClient("processing");
+            started.SetResult(client.BaseAddress);
+            return Task.CompletedTask;
+        }
+
+        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
     private sealed class SearchConsumer(IOptions<SearchOptions> settings)

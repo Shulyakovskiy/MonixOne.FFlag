@@ -30,6 +30,22 @@ public enum FeatBitMode
 }
 
 /// <summary>
+/// Источники, разрешённые для запуска Online без валидного флага.
+/// </summary>
+public enum FeatBitStartupFallback
+{
+    /// <summary>
+    /// Требовать валидный вариант из FeatBit для каждой секции.
+    /// </summary>
+    None,
+
+    /// <summary>
+    /// После истечения StartupWait проверить дисковый кэш, затем локальные настройки.
+    /// </summary>
+    CacheThenLocal,
+}
+
+/// <summary>
 /// Поведение при длительном отсутствии соединения с FeatBit.
 /// </summary>
 public enum StaleOptionsPolicy
@@ -89,6 +105,11 @@ public sealed class FeatBitOptions
     /// Общий бюджет начальной синхронизации, по умолчанию три секунды.
     /// </summary>
     public TimeSpan StartupWait { get; set; } = TimeSpan.FromSeconds(3);
+
+    /// <summary>
+    /// Политика запуска Online для секций без валидного варианта к концу StartupWait.
+    /// </summary>
+    public FeatBitStartupFallback StartupFallback { get; set; }
 
     /// <summary>
     /// Интервал фоновой проверки состояния SDK, по умолчанию пять секунд.
@@ -225,6 +246,21 @@ public static class FeatBitOptionsExtensions
             provider.GetRequiredService<RemoteOptionsWorker>()
         ));
         return registration;
+    }
+
+    /// <summary>
+    /// Готовит конфигурацию до запуска хоста. Вызывайте после Build и до StartAsync или RunAsync,
+    /// если удалённые опции используются в ValidateOnStart или конструкторах hosted services.
+    /// </summary>
+    public static Task InitializeFeatBitAsync(
+        this IHost host,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        return host
+            .Services.GetRequiredService<RemoteOptionsWorker>()
+            .StartAsync(cancellationToken);
     }
 
     private static FeatBitRemoteConfigurationBuilder? FindRegistration(IHostApplicationBuilder host)

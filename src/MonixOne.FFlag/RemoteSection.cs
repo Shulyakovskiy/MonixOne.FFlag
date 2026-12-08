@@ -13,6 +13,7 @@ internal interface IRemoteSection
     string FlagKey { get; }
     FeatBitSectionStatus? Status { get; }
     void Initialize();
+    IReadOnlyList<string> CompleteOnlineStartup();
     bool Reconcile(
         FlagEvaluation evaluation,
         bool configurationChanged,
@@ -25,7 +26,6 @@ internal interface IRemoteSection
 internal sealed class RemoteSection<T> : IRemoteSection
     where T : class
 {
-    // ValidateOnStart can resolve the monitor before the hosted service starts.
     private readonly Lazy<Snapshot> _initial;
     private readonly IServiceProvider _services;
     private readonly PublishedConfiguration _configuration;
@@ -36,6 +36,7 @@ internal sealed class RemoteSection<T> : IRemoteSection
     private readonly object _listenerGate = new();
     private Action<T, string?>[] _listeners = [];
     private Snapshot? _current;
+    private OptionsRejection? _startupRejection;
 
     // Keep the accepted remote basis even when a deployment override hides a change.
     private string? _acceptedRemote;
@@ -69,10 +70,65 @@ internal sealed class RemoteSection<T> : IRemoteSection
 
     public string Section { get; }
     public string FlagKey { get; }
-    public T Value => (Volatile.Read(ref _current) ?? _initial.Value).Value;
+    public T Value
+    {
+        get
+        {
+            if (Volatile.Read(ref _current) is { } current)
+            {
+                return current.Value;
+            }
+
+            if (_options.Mode != FeatBitMode.Online)
+            {
+                return _initial.Value.Value;
+            }
+
+            throw new InvalidOperationException(
+                $"FeatBit options for '{Section}' (flag '{FlagKey}') are not initialized. "
+                    + "Call and await InitializeFeatBitAsync before starting the host when options are read during startup validation or service construction."
+            );
+        }
+    }
+
     public FeatBitSectionStatus? Status => Volatile.Read(ref _current)?.Status;
 
     public void Initialize() => _ = _initial.Value;
+
+    public IReadOnlyList<string> CompleteOnlineStartup()
+    {
+        var rejection = _startupRejection
+            ?? new OptionsRejection("Synchronize", "StartupTimeout", [new("StartupWait", Section)]);
+        var fallbackFailures = Array.Empty<string>();
+        if (_options.StartupFallback == FeatBitStartupFallback.CacheThenLocal)
+        {
+            try
+            {
+                Initialize();
+                return [];
+            }
+            catch (OptionsValidationException error)
+            {
+                fallbackFailures = [.. error.Failures];
+            }
+        }
+
+        LogRejection(
+            rejection.Code,
+            _clock.GetUtcNow(),
+            rejection,
+            inputChanged: true,
+            startupFailed: true
+        );
+        return
+        [
+            .. rejection.Issues.Select(issue =>
+                $"Initial FeatBit options for '{Section}' (flag '{FlagKey}') failed at '{rejection.Stage}' "
+                + $"({rejection.Code}) within StartupWait {_options.StartupWait}: rule '{issue.Rule}', key '{issue.Key}'."
+            ),
+            .. fallbackFailures,
+        ];
+    }
 
     public IDisposable Subscribe(Action<T, string?> listener)
     {
@@ -136,8 +192,8 @@ internal sealed class RemoteSection<T> : IRemoteSection
     )
     {
         var now = _clock.GetUtcNow();
-        var current = Volatile.Read(ref _current)!;
-        var previous = current.Status;
+        var current = Volatile.Read(ref _current);
+        var previous = current?.Status;
         var next = current;
         var json = evaluation.Json;
         var errorCode = evaluation.ErrorCode;
@@ -155,7 +211,7 @@ internal sealed class RemoteSection<T> : IRemoteSection
                     json != _acceptedRemote
                     || configurationChanged
                     || _requiresRevalidation
-                    || previous.Source != source
+                    || previous?.Source != source
                 )
                 {
                     candidateSource = source;
@@ -165,7 +221,11 @@ internal sealed class RemoteSection<T> : IRemoteSection
                 }
             }
             else if (
-                configurationChanged || (useLocal && previous.Source != FeatBitOptionsSource.Local)
+                previous is not null
+                && (
+                    configurationChanged
+                    || (useLocal && previous.Source != FeatBitOptionsSource.Local)
+                )
             )
             {
                 var source = useLocal ? FeatBitOptionsSource.Local : previous.Source;
@@ -181,6 +241,27 @@ internal sealed class RemoteSection<T> : IRemoteSection
             errorCode = error.Code;
         }
 
+        if (rejection is null && evaluation.IsConfigurationError)
+        {
+            rejection = new(
+                "EvaluateFlag",
+                errorCode!,
+                [new(errorCode!, Section, evaluation.Error)]
+            );
+        }
+
+        if (next is null)
+        {
+            if (rejection is not null)
+            {
+                _startupRejection = rejection;
+                LogRejection(rejection.Code, now, rejection, candidateSource, evaluation);
+            }
+
+            return false;
+        }
+
+        _startupRejection = null;
         Publish(
             current,
             next with
@@ -188,25 +269,16 @@ internal sealed class RemoteSection<T> : IRemoteSection
                 Status = next.Status with
                 {
                     CheckedUtc = now,
-                    TransportUpdateUtc = transportUpdate ?? previous.TransportUpdateUtc,
-                    DegradedSinceUtc = errorCode is null ? null : previous.DegradedSinceUtc ?? now,
+                    TransportUpdateUtc = transportUpdate ?? previous?.TransportUpdateUtc,
+                    DegradedSinceUtc = errorCode is null ? null : previous?.DegradedSinceUtc ?? now,
                     ErrorCode = errorCode,
                 },
             }
         );
 
-        var changed = next.Status.Revision != previous.Revision;
+        var changed = next.Status.Revision != previous?.Revision;
         if (errorCode is not null)
         {
-            if (rejection is null && evaluation.IsConfigurationError)
-            {
-                rejection = new(
-                    "EvaluateFlag",
-                    errorCode,
-                    [new(errorCode, Section, evaluation.Error)]
-                );
-            }
-
             LogRejection(
                 errorCode,
                 now,
@@ -216,10 +288,10 @@ internal sealed class RemoteSection<T> : IRemoteSection
                 configurationChanged
                     || (
                         transportUpdate is not null
-                        && transportUpdate != previous.TransportUpdateUtc
+                        && transportUpdate != previous?.TransportUpdateUtc
                     )
             );
-            if (previous.DegradedSinceUtc is null)
+            if (previous?.DegradedSinceUtc is null)
             {
                 RemoteMetrics.Fallback.Add(
                     1,
@@ -230,7 +302,7 @@ internal sealed class RemoteSection<T> : IRemoteSection
             return changed;
         }
 
-        if (previous.DegradedSinceUtc is { } since)
+        if (previous?.DegradedSinceUtc is { } since)
         {
             _log.LogInformation(
                 new EventId(103, "OptionsRecovered"),
@@ -285,8 +357,7 @@ internal sealed class RemoteSection<T> : IRemoteSection
                 {
                     var cached = PrepareCandidate(null, json, FeatBitOptionsSource.DiskCache, now);
                     _acceptedRemote = json;
-                    Publish(null, cached);
-                    return cached;
+                    return PublishInitial(cached);
                 }
             }
             catch (OptionsRejection error)
@@ -307,8 +378,7 @@ internal sealed class RemoteSection<T> : IRemoteSection
         try
         {
             var local = PrepareCandidate(null, null, FeatBitOptionsSource.Local, now);
-            Publish(null, local);
-            return local;
+            return PublishInitial(local);
         }
         catch (OptionsRejection error)
         {
@@ -324,10 +394,28 @@ internal sealed class RemoteSection<T> : IRemoteSection
                 Section,
                 typeof(T),
                 error.Issues.Select(issue =>
-                    $"Initial options for '{Section}' and flag '{FlagKey}' failed at '{error.Stage}': rule '{issue.Rule}', key '{issue.Key}'. Configure a valid local fallback."
+                    $"Initial options for '{Section}' and flag '{FlagKey}' failed at '{error.Stage}': rule '{issue.Rule}', key '{issue.Key}'."
                 )
             );
         }
+    }
+
+    private Snapshot PublishInitial(Snapshot snapshot)
+    {
+        if (_options.Mode == FeatBitMode.Online)
+        {
+            snapshot = snapshot with
+            {
+                Status = snapshot.Status with
+                {
+                    ErrorCode = _startupRejection?.Code ?? "StartupTimeout",
+                },
+            };
+            _startupRejection = null;
+        }
+
+        Publish(null, snapshot);
+        return snapshot;
     }
 
     private Snapshot PrepareCandidate(
@@ -396,13 +484,6 @@ internal sealed class RemoteSection<T> : IRemoteSection
             {
                 rule = $"{method.DeclaringType?.FullName}.{method.Name}";
             }
-            else if (
-                stage == "BindLocal"
-                && error.TargetSite?.DeclaringType == typeof(ConfigurationBinder)
-            )
-            {
-                detail = error.Message;
-            }
 
             throw new OptionsRejection(stage, code, [new(rule, key, error, detail)]);
         }
@@ -458,7 +539,8 @@ internal sealed class RemoteSection<T> : IRemoteSection
                 );
                 if (result.Failed)
                 {
-                    (issues ??= []).Add(new(rule, key, Detail: result.FailureMessage));
+                    var detail = validator is NamedOptionsRule<T> ? result.FailureMessage : null;
+                    (issues ??= []).Add(new(rule, key, Detail: detail));
                 }
             }
             catch (Exception error) when (error is not OutOfMemoryException)
