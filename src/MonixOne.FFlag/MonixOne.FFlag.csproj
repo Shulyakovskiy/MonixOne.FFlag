@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <PackageId>MonixOne.FFlag</PackageId>
-    <Version>0.1.2</Version>
+    <Version>0.2.0</Version>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <Authors>MonixOne</Authors>
     <Description>Deliver validated remote configuration to ASP.NET Core and .NET Worker services with FeatBit JSON flags. Hot-reload Microsoft.Extensions.Options, apply deployment overrides, and retain the last valid settings when updates fail.</Description>

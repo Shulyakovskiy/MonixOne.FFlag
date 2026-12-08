@@ -126,7 +126,7 @@ public sealed class FeatBitRemoteReadiness(FeatBitRemoteStatus status) : IHealth
 
 internal static class RemoteMetrics
 {
-    private static readonly Meter _meter = new("MonixOne.FFlag", "0.1.2");
+    private static readonly Meter _meter = new("MonixOne.FFlag", "0.2.0");
     public static readonly Counter<long> Accepted = _meter.CreateCounter<long>(
         "fflag.options.accepted"
     );

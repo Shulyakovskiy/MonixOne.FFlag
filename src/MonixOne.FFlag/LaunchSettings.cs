@@ -31,6 +31,7 @@ internal sealed class LaunchSettings
         var fields = new List<string>();
         Require(Enum.IsDefined(Package.Mode), nameof(Package.Mode));
         Require(Enum.IsDefined(Package.StalePolicy), nameof(Package.StalePolicy));
+        Require(Enum.IsDefined(Package.StartupFallback), nameof(Package.StartupFallback));
         Require(
             Package.StartupWait >= TimeSpan.Zero && Package.StartupWait <= TimeSpan.FromMinutes(5),
             nameof(Package.StartupWait)
@@ -152,8 +153,8 @@ internal sealed class LaunchSettings
             .Event(Package.EventUri);
         registration.SdkConfiguration?.Invoke(builder);
         var native = builder.Build();
-        // Keep the configured native waiting API when opted into. The host has its own single deadline.
-        if (registration.SdkConfiguration is null && registration.ClientFactory is null)
+        // Online startup has one deadline owned by the worker.
+        if (Package.Mode == FeatBitMode.Online)
         {
             native.StartWaitTime = TimeSpan.Zero;
         }

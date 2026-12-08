@@ -4,6 +4,7 @@ using FeatBit.Sdk.Server.DataSynchronizer;
 using FeatBit.Sdk.Server.Evaluation;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace MonixOne.FFlag;
 
@@ -31,12 +32,14 @@ internal sealed class RemoteOptionsWorker(
     IEnumerable<IRemoteSection> sections,
     TimeProvider clock,
     ILoggerFactory logging
-) : IHostedService, IDisposable
+) : IHostedLifecycleService, IDisposable, IAsyncDisposable
 {
     private readonly FeatBitOptions _options = launch.Package;
     private readonly IRemoteSection[] _sections = [.. sections];
     private readonly ILogger _log = logging.CreateLogger("MonixOne.FFlag");
     private readonly CancellationTokenSource _stop = new();
+    private readonly object _startGate = new();
+    private readonly object _reconcileGate = new();
     private readonly TaskCompletionSource _initialReconciliation = new(
         TaskCreationOptions.RunContinuationsAsynchronously
     );
@@ -50,6 +53,7 @@ internal sealed class RemoteOptionsWorker(
         }
     );
     private IFbClient? _client;
+    private Task? _start;
     private Task? _run;
     private int _configurationChanged;
 
@@ -60,12 +64,33 @@ internal sealed class RemoteOptionsWorker(
 
     public IFbClient? Client => Volatile.Read(ref _client);
 
-    public async Task StartAsync(CancellationToken cancellationToken)
+    public Task StartingAsync(CancellationToken cancellationToken) => StartAsync(cancellationToken);
+
+    public Task StartedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    public Task StoppingAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    public Task StoppedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    public Task StartAsync(CancellationToken cancellationToken)
     {
-        foreach (var section in _sections)
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_startGate)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            section.Initialize();
+            _start ??= StartCoreAsync(cancellationToken);
+            return _start.WaitAsync(cancellationToken);
+        }
+    }
+
+    private async Task StartCoreAsync(CancellationToken cancellationToken)
+    {
+        if (_options.Mode != FeatBitMode.Online)
+        {
+            foreach (var section in _sections)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                section.Initialize();
+            }
         }
 
         var stopping = _stop.Token;
@@ -79,25 +104,81 @@ internal sealed class RemoteOptionsWorker(
         _run = Task.Run(() => RunAsync(stopping), CancellationToken.None);
         try
         {
-            await _initialReconciliation.Task.WaitAsync(
-                _options.StartupWait,
-                clock,
-                cancellationToken
-            );
+            try
+            {
+                await _initialReconciliation.Task.WaitAsync(
+                    _options.StartupWait,
+                    clock,
+                    cancellationToken
+                );
+            }
+            catch (TimeoutException)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_options.Mode == FeatBitMode.Online)
+                {
+                    CompleteOnlineStartup();
+                }
+                else
+                {
+                    _log.LogWarning(
+                        new EventId(106, "StartupDeadline"),
+                        "Initial FeatBit synchronization for {ServiceKey} exceeded {StartupWait}. Accepted fallback remains active; synchronization continues.",
+                        _options.ServiceKey,
+                        _options.StartupWait
+                    );
+                }
+            }
         }
-        catch (TimeoutException)
-        {
-            _log.LogWarning(
-                new EventId(106, "StartupDeadline"),
-                "Initial FeatBit synchronization for {ServiceKey} exceeded {StartupWait}. Accepted fallback remains active; synchronization continues.",
-                _options.ServiceKey,
-                _options.StartupWait
-            );
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch
         {
             await _stop.CancelAsync();
             throw;
+        }
+    }
+
+    private void CompleteOnlineStartup()
+    {
+        lock (_reconcileGate)
+        {
+            var failures = new List<string>();
+            var changed = new List<IRemoteSection>();
+            foreach (var section in _sections)
+            {
+                if (section.Status is not null)
+                {
+                    continue;
+                }
+
+                failures.AddRange(section.CompleteOnlineStartup());
+                if (section.Status is not null)
+                {
+                    changed.Add(section);
+                }
+            }
+
+            if (failures.Count != 0)
+            {
+                throw new OptionsValidationException(
+                    registration.SectionName,
+                    typeof(FeatBitOptions),
+                    failures
+                );
+            }
+
+            if (changed.Count > 0)
+            {
+                _log.LogWarning(
+                    new EventId(106, "StartupDeadline"),
+                    "FeatBit used startup fallback for {SectionCount} sections after {StartupWait} for {ServiceKey}; synchronization continues.",
+                    changed.Count,
+                    _options.StartupWait,
+                    _options.ServiceKey
+                );
+                Notify(changed);
+            }
+
+            _initialReconciliation.TrySetResult();
         }
     }
 
@@ -116,6 +197,15 @@ internal sealed class RemoteOptionsWorker(
         {
             _stop.Cancel();
             _stop.Dispose();
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        Dispose();
+        if (_run is not null)
+        {
+            await _run;
         }
     }
 
@@ -257,6 +347,14 @@ internal sealed class RemoteOptionsWorker(
 
     private void Reconcile(IFbClient? client, CancellationToken cancellationToken)
     {
+        lock (_reconcileGate)
+        {
+            ReconcileSections(client, cancellationToken);
+        }
+    }
+
+    private void ReconcileSections(IFbClient? client, CancellationToken cancellationToken)
+    {
         var configurationChanged = Interlocked.Exchange(ref _configurationChanged, 0) != 0;
         var now = clock.GetUtcNow();
         var lastSignal = Volatile.Read(ref _transportTicks);
@@ -276,7 +374,13 @@ internal sealed class RemoteOptionsWorker(
         var localOnly = _options.Mode == FeatBitMode.LocalOnly;
         var stale =
             online && !ready && now - (transport ?? _unavailableSince) >= _options.StaleAfter;
-        var useLocal = localOnly || (stale && _options.StalePolicy == StaleOptionsPolicy.UseLocal);
+        var useLocal =
+            localOnly
+            || (
+                stale
+                && _initialReconciliation.Task.IsCompletedSuccessfully
+                && _options.StalePolicy == StaleOptionsPolicy.UseLocal
+            );
         var changed = new List<IRemoteSection>();
         foreach (var section in _sections)
         {
@@ -327,38 +431,49 @@ internal sealed class RemoteOptionsWorker(
             }
         }
 
-        if (changed.Count > 0)
-        {
-            try
-            {
-                registration.Configuration.Notify();
-            }
-            catch (Exception error) when (error is not OutOfMemoryException)
-            {
-                foreach (var section in changed)
-                {
-                    _log.LogError(
-                        new EventId(112, "ReloadSubscriberFailed"),
-                        new SafeRemoteException(error),
-                        "{Stage} failed while notifying subscribers after updating {ServiceKey} {Section} {FlagKey} to revision {Revision}. Accepted options remain active.",
-                        "NotifyConfiguration",
-                        _options.ServiceKey,
-                        section.Section,
-                        section.FlagKey,
-                        section.Status?.Revision
-                    );
-                }
-            }
+        Notify(changed);
 
+        var initialized =
+            online && _sections.Length > 0
+                ? _sections.All(section => section.Status is not null)
+                : ready || localOnly;
+        if (initialized)
+        {
+            _initialReconciliation.TrySetResult();
+        }
+    }
+
+    private void Notify(List<IRemoteSection> changed)
+    {
+        if (changed.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            registration.Configuration.Notify();
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
             foreach (var section in changed)
             {
-                section.Notify();
+                _log.LogError(
+                    new EventId(112, "ReloadSubscriberFailed"),
+                    new SafeRemoteException(error),
+                    "{Stage} failed while notifying subscribers after updating {ServiceKey} {Section} {FlagKey} to revision {Revision}. Accepted options remain active.",
+                    "NotifyConfiguration",
+                    _options.ServiceKey,
+                    section.Section,
+                    section.FlagKey,
+                    section.Status?.Revision
+                );
             }
         }
 
-        if (ready || localOnly)
+        foreach (var section in changed)
         {
-            _initialReconciliation.TrySetResult();
+            section.Notify();
         }
     }
 

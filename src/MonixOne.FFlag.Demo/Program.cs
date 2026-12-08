@@ -30,6 +30,7 @@ app.MapGet("/feature/{key}", (FeatBitRemoteStatus status, string key) =>
         : Results.StatusCode(StatusCodes.Status503ServiceUnavailable)
 );
 app.MapHealthChecks("/ready");
+await app.InitializeFeatBitAsync();
 await app.RunAsync();
 
 public sealed class SearchPolicy(IOptions<SearchOptions> settings)
