@@ -539,7 +539,9 @@ internal sealed class RemoteSection<T> : IRemoteSection
                 );
                 if (result.Failed)
                 {
-                    var detail = validator is NamedOptionsRule<T> ? result.FailureMessage : null;
+                    var detail = validator is NamedOptionsRule<T> or ITrustedOptionsValidator<T>
+                        ? result.FailureMessage
+                        : null;
                     (issues ??= []).Add(new(rule, key, Detail: detail));
                 }
             }
