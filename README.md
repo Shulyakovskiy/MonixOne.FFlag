@@ -149,7 +149,9 @@ public sealed class SearchOptions
 
 Ошибка запуска содержит секцию, ключ флага и категорию ошибки, например `StartupTimeout`, `FlagNotFound` или `ValidationFailed`. Для именованного правила также выводится ключ поля. Запуск с fallback отражается как `Degraded` до получения валидного флага. Если существующий флаг выключен в FeatBit, SDK возвращает его `off`-вариант, который проходит обычную валидацию.
 
-Для бизнес-правил укажите стабильное имя и ключ относительно секции, например `.ValidateRule("SearchTimeoutBudget", nameof(SearchOptions.MaxResults), options => options.MaxResults * 5 < options.TimeoutMs)`. Штатные `Validate`, `ValidateDataAnnotations` и `IValidateOptions<T>` также поддерживаются. Для них журнал содержит имя валидатора или метода и ключ секции. Тексты ошибок произвольных валидаторов и JSON-документы не записываются в диагностику.
+Для бизнес-правил укажите стабильное имя и ключ относительно секции, например `.ValidateRule("SearchTimeoutBudget", nameof(SearchOptions.MaxResults), options => options.MaxResults * 5 < options.TimeoutMs)`. Штатные `Validate`, `ValidateDataAnnotations` и `IValidateOptions<T>` также поддерживаются. Для них журнал содержит имя валидатора или метода и ключ секции. По умолчанию тексты ошибок валидаторов и JSON-документы не записываются в диагностику.
+
+Чтобы разрешить вывод сообщений конкретного валидатора в `FailureDetail`, реализуйте `ITrustedOptionsValidator<T>` и зарегистрируйте его как `IValidateOptions<T>`. Все сообщения из `ValidateOptionsResult.Fail` этого валидатора попадут в журнал при запуске и обновлениях. Используйте только заранее известные безопасные формулировки без значений настроек, входных данных и текста исключений. Исключения самого валидатора по-прежнему обезличиваются.
 
 ## Нативный SDK
 

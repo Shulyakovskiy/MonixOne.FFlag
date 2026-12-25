@@ -599,6 +599,10 @@ public sealed class RemoteOptionsTests
             .PostConfigure(options => options.Stages.Add("post-configure"))
             .Validate(options => options.Stages.SequenceEqual(["configure", "post-configure"]));
         builder.Services.AddSingleton<SearchConsumer>();
+        builder.Services.AddSingleton<IValidateOptions<SearchOptions>, TrustedSearchValidator>();
+        builder
+            .Services.AddOptions<SearchOptions>()
+            .Validate(o => o.MaxResults != 74, "private-payload");
 
         var host = builder.Build();
         await using var hostLifetime = (IAsyncDisposable)host;
@@ -670,6 +674,9 @@ public sealed class RemoteOptionsTests
                     "Search:MaxResults",
                     "SearchTimeoutBudget"
                 ),
+                ("""{"maxResults":74,"timeoutMs":1500}""", "Validate", "Search", ""),
+                ("""{"maxResults":75,"timeoutMs":1500}""", "Validate", "Search", "safe-a; safe-b"),
+                ("""{"maxResults":76,"timeoutMs":1500}""", "Validate", "Search", ""),
                 ("""{"maxResults":77,"timeoutMs":1500}""", "Validate", "Search:MaxResults", ""),
             }
         )
@@ -700,7 +707,10 @@ public sealed class RemoteOptionsTests
             Assert.Equal(FeatBitOptionsSource.FeatBit, rejection.Fields["Source"]);
             Assert.Equal(ReasonKind.Fallthrough, rejection.Fields["EvaluationKind"]);
             Assert.Equal("on", rejection.Fields["VariationId"]);
-            Assert.Contains(detail, rejection.Fields["FailureDetail"]?.ToString() ?? "");
+            if (stage == "Validate" && detail.Length == 0)
+                Assert.Null(rejection.Fields["FailureDetail"]);
+            else if (detail.Length > 0)
+                Assert.Contains(detail, rejection.Fields["FailureDetail"]?.ToString());
             Assert.Same(exposed, options.CurrentValue);
             Assert.False(received.Reader.TryRead(out _));
         }
@@ -1021,6 +1031,17 @@ public sealed class RemoteOptionsTests
                 },
             }
         );
+
+    private sealed class TrustedSearchValidator : ITrustedOptionsValidator<SearchOptions>
+    {
+        public ValidateOptionsResult Validate(string? name, SearchOptions options) =>
+            options.MaxResults switch
+            {
+                75 => ValidateOptionsResult.Fail(["safe-a", "safe-b"]),
+                76 => throw new InvalidOperationException("private-payload"),
+                _ => ValidateOptionsResult.Success,
+            };
+    }
 
     public sealed class SearchOptions
     {
